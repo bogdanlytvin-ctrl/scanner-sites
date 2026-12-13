@@ -1,16 +1,15 @@
+import { loadSearch } from "./setup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
-registerHooks({ resolve(specifier, context, next) {
-  return next(/^\.\/[\w-]+$/.test(specifier) && context.parentURL?.includes("/src/lib/") ? specifier + ".ts" : specifier, context);
-} });
-const { discoverBusinessesAt, geocodeCity, regionalCity } = await import("../src/lib/osm-search.ts");
 
 const readAsset = async path => new Response(await readFile(new URL("../public" + path, import.meta.url)));
 const unavailable = () => new Response(null, { status: 503 });
 
 test("real city snapshots return dated places with valid OSM references and contacts", async t => {
+  const { discoverBusinessesAt, geocodeCity } = await loadSearch();
+  const snapshots = await Promise.all(["/osm/lviv-osm.json", "/osm/kyiv-osm.json"].map(async path => (await readAsset(path)).json()));
+  t.mock.method(Date, "now", () => Math.max(...snapshots.map(snapshot => Date.parse(snapshot.asOf))) + 86_400_000);
   t.mock.method(globalThis, "fetch", unavailable);
   for (const [city, niche, type] of [["Львів", "піцерія", "restaurant"], ["Київ", "стоматологія", "dentist"]]) {
     const { lat, lng } = await geocodeCity(city, "ua");
@@ -28,13 +27,15 @@ test("real city snapshots return dated places with valid OSM references and cont
   }
 });
 
-test("a saved city alias stays country-specific", () => {
+test("a saved city alias stays country-specific", async () => {
+  const { regionalCity } = await loadSearch();
   assert.equal(regionalCity("Lviv, Ukraine", "ua").city, "Львів");
   assert.equal(regionalCity("Lviv, Canada"), undefined);
   assert.equal(regionalCity("Київ", "pl"), undefined);
 });
 
 test("an unavailable feed cannot become a successful empty result or substitute another city", async t => {
+  const { discoverBusinessesAt } = await loadSearch();
   t.mock.method(globalThis, "fetch", unavailable);
   await assert.rejects(discoverBusinessesAt(49.839, 24.031, "unmatched987654", 5, 1, true, readAsset), /недоступне/);
   let assetRequested = false;
@@ -46,6 +47,7 @@ test("an unavailable feed cannot become a successful empty result or substitute 
 });
 
 test("uses a newer weekly directory and reuses it in a warm worker", async t => {
+  const { discoverBusinessesAt } = await loadSearch();
   const snapshot = await (await readAsset("/osm/lviv-osm.json")).json();
   const day = 86_400_000;
   const clock = Date.parse(snapshot.asOf) + day * 60;
@@ -66,6 +68,7 @@ test("uses a newer weekly directory and reuses it in a warm worker", async t => 
 });
 
 test("an unreadable weekly file falls back to the shipped directory during a live outage", async t => {
+  const { discoverBusinessesAt } = await loadSearch();
   const snapshot = await (await readAsset("/osm/kyiv-osm.json")).json();
   const clock = Date.parse(snapshot.asOf) + 100 * 86_400_000;
   t.mock.method(Date, "now", () => clock);
@@ -78,7 +81,6 @@ test("an unreadable weekly file falls back to the shipped directory during a liv
 });
 
 import { gzipSync } from "node:zlib";
-const { tileCells } = await import("../src/lib/osm-search.ts");
 
 const tileOf = (cell, rows) => ({
   city: "tile:" + cell, asOf: "2026-11-19T01:48:17Z",
@@ -86,6 +88,7 @@ const tileOf = (cell, rows) => ({
 });
 
 test("a city outside Lviv/Kyiv is served from country tiles, falling back to the CDN mirror", async t => {
+  const { discoverBusinessesAt } = await loadSearch();
   const rows = [...Array(8)].map((_, i) => ["n", 1000 + i, 48.4647 + i * 0.002, 35.0462, { amenity: "dentist", name: "Дент " + i, phone: "+38056" + (1000000 + i) }]);
   rows.push(["n", 2000, 48.9, 35.0462, { amenity: "dentist", name: "Далеко" }]);
   const urls = [];
@@ -104,7 +107,8 @@ test("a city outside Lviv/Kyiv is served from country tiles, falling back to the
   assert.ok(!urls.some(u => u.includes("overpass")));
 });
 
-test("tile cells cover the search circle", () => {
+test("tile cells cover the search circle", async () => {
+  const { tileCells } = await loadSearch();
   assert.deepEqual(tileCells(48.46, 35.04, 5), ["48_34", "48_35"]);
   assert.equal(tileCells(50.45, 30.52, 50).length, 6);
 });

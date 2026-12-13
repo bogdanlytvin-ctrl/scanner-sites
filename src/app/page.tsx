@@ -29,13 +29,19 @@ type Lead = {
   summary: string; suggestion: string; evidence: { label: string; url: string }[];
   contact: { value: string; source: string; kind: "phone" | "email" | "social" } | null;
   branches?: number; branchAddresses?: string[]; gaps?: { label: string; strong: boolean }[]; shot?: boolean;
-  draft?: { subject: string; text: string; source: "claude" | "template"; at: string };
+  draft?: { subject: string; text: string; source: "claude" | "template"; at: string; revision?: string };
   score?: number; expiry?: { what: "domain" | "ssl"; date: string };
   report?: { token: string; at: string };
+  reportPending?: "publish" | "replace" | "revoke";
   kind?: string; statusAt?: string; history?: { status: string; at: string }[];
 };
 type Sender = { name: string; phone: string; email: string; telegram: string; site: string };
-type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number }; sender?: Sender | null };
+type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage };
+type UsageRow = { resource: string; calls: number; failed: number; refused: number; denied: number; ms: number; input: number; output: number; cost?: number };
+type Usage = {
+  days: number; resources: UsageRow[]; today: { drafts: number; reports: number };
+  cost: { currency: string; total: number; missing: string[]; campaigns: Record<string, { amount: number; complete: boolean }> } | null;
+};
 type Action = Record<string, unknown>;
 const activePhases: Phase[] = ["queued", "discovering", "checking"];
 
@@ -159,6 +165,33 @@ function AnalyticsPanel({ data }: { data: Snapshot }) {
   </section>;
 }
 
+const resourceNames: Record<string, string> = {
+  search: "Пошук на карті", site: "Перевірка сайту", probe: "Перевірка в браузері", pagespeed: "Google PageSpeed", ai: "Листи від Claude",
+};
+
+/** Real work done by this workspace. Money appears only when the owner has set the prices. */
+function UsagePanel({ data }: { data: Snapshot }) {
+  const usage = data.usage;
+  if (!usage) return null;
+  const { cost } = usage;
+  const money = (value: number) => (value > 0 && value < 0.0001 ? "< 0.0001" : value > 0 && value < 0.01 ? value.toFixed(4) : value.toFixed(2)) + " " + cost?.currency;
+  return <section className="lf-panel lf-analytics" aria-labelledby="lf-usage-title">
+    <h2 id="lf-usage-title">Використання за {usage.days} днів</h2>
+    <p className="lf-muted">Сьогодні: листи Claude {usage.today.drafts}/{data.limits.draftsPerDay ?? "—"}, звіти {usage.today.reports}/{data.limits.reportsPerDay ?? "—"}</p>
+    {!usage.resources.length ? <p className="lf-muted">Дані з’являться після першого пошуку.</p> :
+      <div className="lf-table-wrap"><table className="lf-table"><caption>Фактично виконана робота</caption>
+        <thead><tr><th>Що</th><th>Спроб</th><th>З них збій</th><th>Відхилив сервіс</th><th>Не пустив ліміт</th><th>Хвилин</th>{cost && <th>Вартість</th>}</tr></thead>
+        <tbody>{usage.resources.map(r => <tr key={r.resource}><td>{resourceNames[r.resource] ?? r.resource}</td><td>{r.calls}</td><td>{r.failed}</td><td>{r.refused}</td><td>{r.denied}</td><td>{(r.ms / 60_000).toFixed(1)}</td>{cost && <td>{cost.missing.includes(r.resource) ? (r.cost ? "від " + money(r.cost) : "невідомо") : money(r.cost ?? 0)}</td>}</tr>)}</tbody></table></div>}
+    {cost ? <>
+      <p className="lf-muted">Змінна собівартість: {cost.missing.length ? "щонайменше " : ""}{money(cost.total)}{data.leads.length > 0 && <> · на компанію в кабінеті: {money(cost.total / data.leads.length)}</>}. Постійні витрати на сервер сюди не входять.</p>
+      {cost.missing.length > 0 && <p className="lf-muted">Немає ціни або кількості токенів для: {cost.missing.map(r => resourceNames[r] ?? r).join(", ")}.</p>}
+      {data.campaigns.some(c => cost.campaigns[c.id] !== undefined) && <div className="lf-table-wrap"><table className="lf-table"><caption>Собівартість за пошуками</caption>
+        <thead><tr><th>Пошук</th><th>Вартість</th></tr></thead>
+        <tbody>{data.campaigns.filter(c => cost.campaigns[c.id] !== undefined).map(c => <tr key={c.id}><td>{c.query} · {c.city}</td><td>{cost.campaigns[c.id].complete ? "" : cost.campaigns[c.id].amount ? "від " : "невідомо"}{(cost.campaigns[c.id].complete || cost.campaigns[c.id].amount > 0) && money(cost.campaigns[c.id].amount)}</td></tr>)}</tbody></table></div>}
+    </> : <p className="lf-muted">Собівартість не показано: ціни ще не задано.</p>}
+  </section>;
+}
+
 function daysAgo(iso?: string) {
   const t = iso ? Date.parse(iso) : NaN;
   return Number.isFinite(t) ? Math.floor((Date.now() - t) / 86_400_000) : null;
@@ -184,47 +217,75 @@ const reportUrl = (lead: Lead) => lead.report ? window.location.origin + "/r/" +
 function ReportBox({ lead, busy, act }: { lead: Lead; busy: boolean; act: (action: "report" | "report-delete") => void }) {
   const [copied, setCopied] = useState(false);
   const [confirm, setConfirm] = useState(false);
-  if (!lead.report) return <div className="lf-report"><button className="lf-btn lf-small" disabled={busy} onClick={() => act("report")}><FileText /> Звіт для клієнта</button></div>;
+  const pending = lead.reportPending;
+  const revoke = () => {
+    if (confirm || pending === "revoke") {
+      setConfirm(false);
+      act("report-delete");
+    } else {
+      setConfirm(true);
+    }
+  };
+  if (!lead.report) return <div className="lf-report">
+    <div className="lf-tools">
+      <button className="lf-btn lf-small" disabled={busy || pending === "revoke"} onClick={() => act("report")}><FileText /> {pending ? "Повторити публікацію" : "Звіт для клієнта"}</button>
+      {pending && <button className="lf-btn lf-small" disabled={busy} onClick={revoke}><Trash2 /> {confirm || pending === "revoke" ? "Підтвердити відкликання" : "Скасувати публікацію"}</button>}
+    </div>
+    {pending && <p className="lf-draft-hint" role="status">Операцію зі звітом ще не підтверджено.</p>}
+  </div>;
   const url = reportUrl(lead);
   return <div className="lf-report">
     <p><strong>Звіт для клієнта:</strong> <a href={url} target="_blank" rel="noreferrer">{url.replace(/^https?:\/\//, "")} <ExternalLink size={13} /></a></p>
     <div className="lf-tools">
       <button className="lf-btn lf-small" onClick={async () => { try { await navigator.clipboard.writeText(url); setCopied(true); window.setTimeout(() => setCopied(false), 2000); } catch { /* the link stays selectable */ } }}>{copied ? <Check /> : <Copy />}{copied ? "Скопійовано" : "Копіювати посилання"}</button>
-      <button className="lf-btn lf-small" disabled={busy} onClick={() => act("report")} title="Створити новий звіт з останньої перевірки (старе посилання перестане працювати)"><RefreshCw /> Оновити</button>
-      <button className="lf-btn lf-small" disabled={busy} onClick={() => { if (confirm) { setConfirm(false); act("report-delete"); } else setConfirm(true); }}><Trash2 />{confirm ? "Так, видалити" : "Видалити"}</button>
+      <button className="lf-btn lf-small" disabled={busy || pending === "revoke"} onClick={() => act("report")} title="Створити новий звіт з останньої перевірки"><RefreshCw /> {pending ? "Повторити оновлення" : "Оновити"}</button>
+      <button className="lf-btn lf-small" disabled={busy} onClick={revoke}><Trash2 />{pending === "revoke" ? "Повторити відкликання" : confirm ? "Так, видалити" : "Видалити"}</button>
     </div>
+    {pending && <p className="lf-draft-hint" role="status">{pending === "replace" ? "Новий звіт збережено. Попереднє посилання ще відкликається." : "Операцію зі звітом ще не підтверджено."}</p>}
     <p className="lf-draft-hint">Посилання бачить кожен, кому ви його надішлете. Нотатки, статуси й оцінка в звіт не потрапляють.</p>
   </div>;
 }
 
 /** Offer letter: drafted on request, edited and sent by a person (never sent automatically). */
-function DraftBox({ lead, busy, drafting, write }: { lead: Lead; busy: boolean; drafting: boolean; write: () => void }) {
-  const [text, setText] = useState(lead.draft?.text || "");
+function DraftBox({ lead, busy, drafting, write, save }: { lead: Lead; busy: boolean; drafting: boolean; write: () => void; save: (text: string, revision: string) => Promise<boolean> }) {
+  const [edit, setEdit] = useState<{ text: string; revision: string } | null>(null);
   const [copied, setCopied] = useState(false);
-  useEffect(() => { setText(lead.draft?.text || ""); }, [lead.draft?.text]);
   if (drafting) return <div className="lf-draft"><p className="lf-draft-wait"><LoaderCircle className="animate-spin" size={15}/> Claude пише лист… це 5–30 секунд.</p></div>;
   if (!lead.draft) return <div className="lf-draft"><button className="lf-btn lf-small" disabled={busy} onClick={write}><PenLine /> Написати пропозицію</button></div>;
   const email = known(lead.email);
+  const revision = lead.draft.revision ?? lead.draft.at;
+  const text = edit?.text ?? lead.draft.text;
+  const changeText = (value: string) => setEdit({ text: value, revision: edit?.revision ?? revision });
   const copy = async () => {
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 2000); } catch { /* clipboard blocked: the text stays selectable */ }
   };
   return <details className="lf-draft" open>
     <summary>Лист-пропозиція{lead.draft.source === "template" ? " (шаблон)" : ""} <ChevronDown size={15}/></summary>
     {lead.draft.subject && <p className="lf-draft-subject"><strong>Тема:</strong> {lead.draft.subject}</p>}
-    <label><span className="sr-only">Текст пропозиції для {lead.name}</span><textarea value={text} maxLength={3000} rows={9} onChange={e => setText(e.target.value)} /></label>
+    <label><span className="sr-only">Текст пропозиції для {lead.name}</span><textarea value={text} disabled={busy} maxLength={3000} rows={9} onChange={e => changeText(e.target.value)} /></label>
     <p className="lf-draft-hint">Перечитайте, підставте своє ім'я й телефон і надішліть самі.{lead.draft.source === "template" ? " Claude зараз недоступний, тому це шаблон." : ""}</p>
     <div className="lf-tools">
       <button className="lf-btn lf-small" onClick={() => void copy()}>{copied ? <Check /> : <Copy />}{copied ? "Скопійовано" : "Копіювати"}</button>
       {email && <a className="lf-btn lf-small" href={"mailto:" + encodeURIComponent(email) + "?subject=" + encodeURIComponent(lead.draft.subject || "") + "&body=" + encodeURIComponent(text)}><Mail /> Відкрити в пошті</a>}
-      {lead.report && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" onClick={() => setText(t => t.replace(/\s*$/, "") + "\n\nКороткий аудит вашого сайту: " + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
-      <button className="lf-btn lf-small" disabled={busy} onClick={write}><RefreshCw /> Написати інакше</button>
+      {lead.report && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.trimEnd() + "\n\nКороткий аудит вашого сайту: " + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
+      {edit && <button className="lf-btn lf-small" disabled={busy || !text.trim() || text.length > 3000} onClick={async () => { if (await save(edit.text, edit.revision)) setEdit(null); }}>Зберегти чернетку</button>}
+      {edit && <button className="lf-btn lf-small" disabled={busy} onClick={() => setEdit(null)}>Скасувати правки</button>}
+      <button className="lf-btn lf-small" disabled={busy || !!edit} onClick={write}><RefreshCw /> Написати інакше</button>
     </div>
   </details>;
 }
 
-function LeadCard({ lead, campaign, busy, drafting, save, write, reportAct }: { lead: Lead; campaign?: Campaign; busy: boolean; drafting: boolean; save: (status: Status, notes?: string) => void; write: () => void; reportAct: (action: "report" | "report-delete") => void }) {
-  const [notes, setNotes] = useState(lead.notes || "");
-  useEffect(() => { setNotes(lead.notes || ""); }, [lead.notes]);
+function LeadCard({ lead, campaign, busy, drafting, saveStatus, saveNote, saveDraft, write, reportAct }: {
+  lead: Lead; campaign?: Campaign; busy: boolean; drafting: boolean;
+  saveStatus: (status: Status) => void;
+  saveNote: (notes: string, previous: string) => Promise<boolean>;
+  saveDraft: (text: string, revision: string) => Promise<boolean>;
+  write: () => void;
+  reportAct: (action: "report" | "report-delete") => void;
+}) {
+  const [note, setNote] = useState<{ text: string; previous: string } | null>(null);
+  const savedNotes = lead.notes || "";
+  const notes = note?.text ?? savedNotes;
   const rawSite = known(lead.website);
   const website = publicLink(rawSite) || (/^[\da-z.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(rawSite) ? publicLink("https://" + rawSite) : undefined);
   const source = publicLink(lead.contact?.source);
@@ -251,7 +312,7 @@ function LeadCard({ lead, campaign, busy, drafting, save, write, reportAct }: { 
     </div>; })()}
     {lead.suggestion && <p className="lf-suggestion"><strong>{lead.priority === "high" ? "Що запропонувати" : "Наступна дія"}</strong> {lead.suggestion}</p>}
     <ReportBox lead={lead} busy={busy} act={reportAct}/>
-    <DraftBox lead={lead} busy={busy} drafting={drafting} write={write}/>
+    <DraftBox lead={lead} busy={busy} drafting={drafting} write={write} save={saveDraft}/>
     <details><summary>Докази й контакти <ChevronDown size={15} /></summary>
       <div className="lf-proof"><strong>{confidenceNames[lead.confidence]}</strong>
         {lead.evidence.map((item, i) => <div key={i}>{publicLink(item.url) ? <a href={publicLink(item.url)} target="_blank" rel="noreferrer">{item.label} <ExternalLink size={13}/></a> : item.label}</div>)}
@@ -265,23 +326,23 @@ function LeadCard({ lead, campaign, busy, drafting, save, write, reportAct }: { 
         {!lead.contact && !known(lead.phone) && !known(lead.email) && <div>Публічний контакт поки не підтверджено.</div>}
       </div>
     </details>
-    <div className="lf-status-row"><label>Мій статус<select aria-label={'Статус компанії ' + lead.name} value={lead.status} disabled={busy} onChange={e => save(e.target.value as Status)}>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
-      <details className="lf-note"><summary>Нотатка{lead.notes && <Check size={14}/>}</summary><label><span className="sr-only">Нотатка про компанію</span><textarea value={notes} maxLength={1000} onChange={e => setNotes(e.target.value)} /></label><button className="lf-btn lf-small" disabled={busy || notes === (lead.notes || "")} onClick={() => save(lead.status, notes)}>Зберегти нотатку</button></details>
+    <div className="lf-status-row"><label>Мій статус<select aria-label={'Статус компанії ' + lead.name} value={lead.status} disabled={busy} onChange={e => saveStatus(e.target.value as Status)}>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
+      <details className="lf-note"><summary>Нотатка{lead.notes && <Check size={14}/>}</summary><label><span className="sr-only">Нотатка про компанію</span><textarea value={notes} disabled={busy} maxLength={1600} onChange={e => setNote({ text: e.target.value, previous: note?.previous ?? savedNotes })} /></label><div className="lf-tools"><button className="lf-btn lf-small" disabled={busy || !note || notes === savedNotes} onClick={async () => { if (note && await saveNote(note.text, note.previous)) setNote(null); }}>Зберегти нотатку</button>{note && <button className="lf-btn lf-small" disabled={busy} onClick={() => setNote(null)}>Скасувати правки</button>}</div></details>
     </div>
   </article>;
 }
 
 /** The contacts shown at the end of every client report and used to sign letters. */
-function SenderPanel({ sender, busy, save }: { sender?: Sender | null; busy: boolean; save: (s: Sender) => void }) {
+function SenderPanel({ sender, busy, save }: { sender?: Sender | null; busy: boolean; save: (s: Sender, changed: string[]) => Promise<boolean> }) {
   const empty: Sender = { name: "", phone: "", email: "", telegram: "", site: "" };
-  const [form, setForm] = useState<Sender>({ ...empty, ...(sender || {}) });
-  useEffect(() => { setForm({ ...empty, ...(sender || {}) }); }, [sender?.name, sender?.phone, sender?.email, sender?.telegram, sender?.site]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [changes, setChanges] = useState<Partial<Sender>>({});
+  const form = { ...empty, ...sender, ...changes };
   const field = (key: keyof Sender, label: string, placeholder: string) =>
-    <label key={key}>{label}<input value={form[key]} placeholder={placeholder} maxLength={key === "site" ? 200 : 80} onChange={e => setForm({ ...form, [key]: e.target.value })} /></label>;
+    <label key={key}>{label}<input value={form[key]} placeholder={placeholder} maxLength={key === "site" ? 200 : 80} disabled={busy} onChange={e => setChanges({ ...changes, [key]: e.target.value })} /></label>;
   return <details className="lf-access"><summary><UserRound size={15} /> Мої контакти для звітів <ChevronDown size={15} /></summary>
     <p>Їх побачить клієнт унизу звіту, ними ж підписуються листи.</p>
     {field("name", "Ім'я", "Богдан")}{field("phone", "Телефон", "+380…")}{field("telegram", "Telegram", "@username")}{field("email", "Пошта", "name@example.com")}{field("site", "Сайт-портфоліо", "https://…")}
-    <button className="lf-btn lf-small" disabled={busy} onClick={() => save(form)}>Зберегти контакти</button>
+    <button className="lf-btn lf-small" disabled={busy || !Object.keys(changes).length} onClick={async () => { if (await save(form, Object.keys(changes))) setChanges({}); }}>Зберегти контакти</button>
   </details>;
 }
 
@@ -306,6 +367,7 @@ export default function Home() {
   const [data, setData] = useState<Snapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [mutating, setMutating] = useState(false);
+  const [workspaceVersion, setWorkspaceVersion] = useState(0);
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
   const [selected, setSelected] = useState("");
@@ -333,6 +395,7 @@ export default function Home() {
   }, []);
   const running = data?.campaigns.some(c => !c.paused && activePhases.includes(c.phase));
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- refresh() sets state only after the server answers
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, running ? 4000 : 30000);
     window.addEventListener("focus", refresh);
@@ -346,6 +409,7 @@ export default function Home() {
       const next = await api<Snapshot>(action);
       setData(next);
       if (action.action === "create") { setShowForm(false); setSelected(""); setPriority("all"); setStatus("all"); }
+      if (action.action === "restore") setWorkspaceVersion(version => version + 1);
       if (action.action === "restore" || (action.action === "delete" && action.id === selected)) setSelected("");
       return true;
     } catch (e) { setError(e instanceof Error ? e.message : "Не вдалося зберегти зміни."); return false; }
@@ -374,7 +438,7 @@ export default function Home() {
     </div></header>
     <main className="lf-container lf-main">
       <div className="lf-title-row"><div><h1>Пошук клієнтів</h1><p>Задайте нішу та місто. Перевірки продовжаться, коли ви закриєте сайт.</p></div><div className="lf-tools"><button className="lf-btn" aria-pressed={showAnalytics} disabled={!data} onClick={() => setShowAnalytics(v => !v)}><BarChart3 size={15}/> Аналітика</button><button className="lf-btn" disabled={mutating || loading} onClick={() => void refresh()}><RefreshCw size={15}/> Оновити</button></div></div>
-      {showAnalytics && data && <AnalyticsPanel data={data}/>}
+      {showAnalytics && data && <><AnalyticsPanel data={data}/><UsagePanel data={data}/></>}
       <div className="lf-metrics" aria-label="Зведення кабінету">
         <div><span><CalendarClock /> Збережені пошуки</span><strong>{data ? campaigns.length : "—"}</strong></div>
         <div><span><ClipboardList /> Компанії в кабінеті</span><strong>{data ? leads.length : "—"}</strong></div>
@@ -390,11 +454,11 @@ export default function Home() {
             <button className={'lf-all ' + (!selected ? "selected" : "")} onClick={() => setSelected("")} aria-pressed={!selected}>Усі пошуки <span>{campaigns.length}</span></button>
             {campaigns.map(c => <CampaignItem key={c.id} item={c} selected={selected === c.id} select={() => setSelected(c.id)} busy={mutating} act={action => void mutate({ action, id: c.id })} setCadence={cadence => void mutate({ action: "cadence", id: c.id, cadence })} />)}
           </div>}
-        </section>{data && <SenderPanel sender={data.sender} busy={mutating} save={sender => void mutate({ action: "settings", sender })}/>}{data && <AccessPanel busy={mutating} transfer={transfer} restore={code => mutate({ action: "restore", code })}/>}</aside>
+        </section>{data && <SenderPanel key={workspaceVersion} sender={data.sender} busy={mutating} save={(sender, changed) => mutate({ action: "settings", sender, changed })}/>}{data && <AccessPanel busy={mutating} transfer={transfer} restore={code => mutate({ action: "restore", code })}/>}</aside>
         <section className="lf-panel lf-results" aria-labelledby="lf-results-title">
           <div className="lf-panel-head"><div><h2 id="lf-results-title">Компанії <span className="lf-count">{scoped.length}</span></h2>{chosen && <p>{chosen.query} · {chosen.city}</p>}</div><a className="lf-btn lf-small" href={"/api/workspace?export=csv" + (selected ? "&campaign=" + encodeURIComponent(selected) : "")} download title="Завантажити таблицю для Excel або Google Таблиць"><Download size={15}/> Таблиця</a><label className="lf-status-filter"><ListFilter size={16}/><span className="sr-only">Фільтр за статусом</span><select value={status} onChange={e => setStatus(e.target.value as Status | "all")}><option value="all">Усі статуси</option>{Object.entries(statuses).map(([id, name]) => <option value={id} key={id}>{name}</option>)}</select></label></div>
           <div className="lf-tabs" aria-label="Пріоритет компаній">{(["all", "high", "review", "low"] as const).map(id => <button key={id} aria-pressed={priority === id} onClick={() => setPriority(id)}>{id === "all" ? "Усі" : id === "high" ? "Високий" : id === "review" ? "Уточнити" : "Низький"} <span>{id === "all" ? byStatus.length : byStatus.filter(l => l.priority === id).length}</span></button>)}</div>
-          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id })} save={(value, notes) => void mutate({ action: "status", id: l.id, status: value, ...(notes !== undefined && { notes }) })}/>)}</div> :
+          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
             <div className="lf-empty" aria-live="polite"><span className="lf-empty-icon">{loading || checkingSelection ? <LoaderCircle className="animate-spin"/> : <Search/>}</span>
               <h3>{loading ? "Відкриваємо кабінет" : !data ? "Не вдалося відкрити кабінет" : scoped.length ? "За цими фільтрами компаній немає" : checkingSelection ? "Пошук триває" : campaigns.length ? "Для цього пошуку ще немає компаній" : "Тут з’являться знайдені компанії"}</h3>
               <p>{loading ? "Завантажуємо збережені пошуки та результати." : !data ? "Спробуйте оновити дані." : scoped.length ? "Змініть пріоритет або статус, щоб побачити інші результати." : checkingSelection ? "Результати з’являтимуться в міру перевірки сайтів." : campaigns.length ? "Стан останньої перевірки вказано в картці пошуку." : "Створіть перший пошук. У кожній картці будуть висновок перевірки, його джерела та статус роботи."}</p>

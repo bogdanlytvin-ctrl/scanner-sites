@@ -98,5 +98,5 @@ export const REPORT_HEADERS = {
   "X-Robots-Tag": "noindex, nofollow",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
-  "Cache-Control": "private, max-age=300",
+  "Cache-Control": "private, no-store",
 };

@@ -1,14 +1,10 @@
+import { loadSearch } from "./setup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-registerHooks({ resolve(specifier, context, next) {
-  return next(/^\.\/[\w-]+$/.test(specifier) && context.parentURL?.includes("/src/lib/") ? specifier + ".ts" : specifier, context);
-} });
-const { geocodeCity, searchOverpassAt, validCoordinates } = await import("../src/lib/osm-search.ts");
 import { parseQuery } from "../src/lib/query-parser.ts";
 import { calculateLeadScoreDetailed, getWebsiteEvidence, scoreLead } from "../src/lib/scoring.ts";
 
-const center = { lat: 49.84, lon: 24.03 };
+const center = { lat: 48.46, lon: 35.04 };
 
 function place(id, { type = "node", tags = {}, point = center } = {}) {
   return {
@@ -21,6 +17,7 @@ function place(id, { type = "node", tags = {}, point = center } = {}) {
 
 function mockOverpass(t, response) {
   return t.mock.method(globalThis, "fetch", (_url, options) => {
+    if (options?.method !== "POST") return new Response(null, { status: 503 });
     const query = new URLSearchParams(options.body).get("data");
     return Response.json(response(query, String(_url)));
   });
@@ -37,6 +34,7 @@ test("smart query recognizes Ukrainian cases and multi-word cities", () => {
 });
 
 test("pizza query requires cuisine for all geometry types", async (t) => {
+  const { searchOverpassAt } = await loadSearch();
   mockOverpass(t, (query) => {
     assert.match(query, /nwr\["amenity"="restaurant"\]\["cuisine"~"\(\^\|;\) \*pizza \*\(;\|\$\)",i\]\["name"\]/);
     assert.doesNotMatch(query, /\["amenity"="restaurant"\]\["name"\]/);
@@ -47,6 +45,7 @@ test("pizza query requires cuisine for all geometry types", async (t) => {
 });
 
 test("specialized shop queries avoid an unfiltered shop selector", async (t) => {
+  const { searchOverpassAt } = await loadSearch();
   mockOverpass(t, (query) => {
     assert.match(query, /nwr\["shop"="clothes"\]/);
     assert.doesNotMatch(query, /nwr\["shop"\]\["name"\]/);
@@ -56,6 +55,7 @@ test("specialized shop queries avoid an unfiltered shop selector", async (t) => 
 });
 
 test("ranking considers the full batch and preserves geographically distinct branches", async (t) => {
+  const { searchOverpassAt } = await loadSearch();
   const common = { name: "Same Brand" };
   const earlyLeads = Array.from({ length: 70 }, (_, i) => place(i + 10));
   const branchA = place(100, { type: "way", tags: { ...common, phone: "+380123456789" } });
@@ -72,6 +72,7 @@ test("ranking considers the full batch and preserves geographically distinct bra
 });
 
 test("preserves an independent site when the other website field is a social profile", async (t) => {
+  const { searchOverpassAt } = await loadSearch();
   mockOverpass(t, () => ({
     elements: [
       place(201, { tags: { website: "instagram.com/branch", "contact:website": "https://example.org" } }),
@@ -90,6 +91,7 @@ test("preserves an independent site when the other website field is a social pro
 });
 
 test("duplicate point and outline retain contact details and an existing site", async (t) => {
+  const { searchOverpassAt } = await loadSearch();
   mockOverpass(t, () => ({
     elements: [
       place(210, { tags: { name: "Same location", phone: "+380123456789" } }),
@@ -103,12 +105,16 @@ test("duplicate point and outline retain contact details and an existing site", 
 });
 
 test("a malformed mirror response cannot win as an empty search", async (t) => {
-  mockOverpass(t, (_query, url) => url.includes("kumi") ? {} : { elements: [place(301)] });
+  const { searchOverpassAt } = await loadSearch();
+  let mirrors = 0;
+  mockOverpass(t, () => ++mirrors === 1 ? {} : { elements: [place(301)] });
   const leads = await searchOverpassAt(center.lat, center.lon, "аптека", 10);
   assert.equal(leads[0].osmId, "node/301");
+  assert.equal(mirrors, 2);
 });
 
 test("selected country excludes foreign geocoder results and unrelated venues", async (t) => {
+  const { geocodeCity, validCoordinates } = await loadSearch();
   const requestedUrls = [];
   t.mock.method(globalThis, "fetch", (target) => {
     const url = new URL(target);

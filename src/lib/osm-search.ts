@@ -2,6 +2,7 @@
 // as a fallback for explicit city searches.
 
 import { mergeSources } from "./merge-sources";
+import { SourceError, combineFailures, httpFailure } from "./failures";
 
 export interface GeoCoords {
   lat: number;
@@ -895,18 +896,26 @@ export async function geocodeCity(city: string, countryCode?: string): Promise<G
   const isCyrillic = /[а-яёіїєґ]/iu.test(city);
   const preferredCountry = cc || (districtQuery ? "ae" : isCyrillic ? "ua" : "");
 
-  let coords = await geocodePhoton(geoQuery, preferredCountry);
+  // null = the service answered "no such place"; a service that could not answer lands in `failures`.
+  const failures: unknown[] = [];
+  const ask = (request: Promise<GeoCoords | null>) => request.catch(error => { failures.push(error); return null; });
+
+  let coords = await ask(geocodePhoton(geoQuery, preferredCountry));
   if (!coords) {
     // The public Nominatim endpoint is only used for an explicit search.
-    coords = await geocodeNominatim(geoQuery, preferredCountry);
+    coords = await ask(geocodeNominatim(geoQuery, preferredCountry));
   }
   if (!coords && !cc && preferredCountry === "ua") {
-    coords = await geocodePhoton(geoQuery);
+    coords = await ask(geocodePhoton(geoQuery));
   }
 
   if (!coords) {
-    throw new Error(
-      `Не вдалося визначити місто «${city}». Уточніть назву й країну або повторіть пошук.`
+    // Only call the city wrong when every service answered: the one that failed may be the one that knows it.
+    if (failures.length)
+      throw combineFailures("Сервіс пошуку міст тимчасово недоступний. Повторіть пошук пізніше.", "geocode", failures);
+    throw new SourceError(
+      `Не вдалося визначити місто «${city}». Уточніть назву й країну або повторіть пошук.`,
+      { kind: "input", source: "geocode" },
     );
   }
 
@@ -920,92 +929,89 @@ export async function geocodeCity(city: string, countryCode?: string): Promise<G
 }
 
 async function geocodePhoton(city: string, countryCode?: string): Promise<GeoCoords | null> {
-  try {
-    // Request multiple results so we can filter for city/settlement types
-    const url = new URL("https://photon.komoot.io/api/");
-    url.searchParams.set("q", city);
-    url.searchParams.set("limit", "15");
-    if (countryCode) url.searchParams.set("countrycode", countryCode.toUpperCase());
-    const resp = await fetch(url, {
-      headers: { "User-Agent": "LeadFinder/1.0" },
-      signal: AbortSignal.timeout(4000),
-    });
+  // Request multiple results so we can filter for city/settlement types
+  const url = new URL("https://photon.komoot.io/api/");
+  url.searchParams.set("q", city);
+  url.searchParams.set("limit", "15");
+  if (countryCode) url.searchParams.set("countrycode", countryCode.toUpperCase());
+  const resp = await fetch(url, {
+    headers: { "User-Agent": "LeadFinder/1.0" },
+    signal: AbortSignal.timeout(4000),
+  });
 
-    if (!resp.ok) return null;
+  if (!resp.ok) throw httpFailure("Photon", resp);
 
-    // Check content-type before parsing JSON
-    const contentType = resp.headers.get("content-type") || "";
-    if (!contentType.includes("json")) {
-      console.warn(`[Photon] Non-JSON response (content-type: ${contentType}, status: ${resp.status}) for city: ${city}`);
-      return null;
-    }
-
-    let data: any;
-    try {
-      data = await resp.json();
-    } catch (parseErr) {
-      console.warn(`[Photon] JSON parse error for city: ${city}`, parseErr);
-      return null;
-    }
-
-    const features = data?.features;
-    if (!Array.isArray(features) || features.length === 0) return null;
-
-    // Priority order for settlement types (higher = better)
-    const typePriority: Record<string, number> = {
-      city: 10,
-      town: 8,
-      municipality: 7,
-      borough: 6,
-      village: 5,
-      suburb: 4,
-      hamlet: 3,
-      neighbourhood: 2,
-      quarter: 2,
-      district: 1,
-    };
-
-    const wantCC = (countryCode || "").toUpperCase();
-    const requestedName = geoCore(city);
-
-    const scored = features.map((f: any) => {
-      const props = f?.properties || {};
-      const country = String(props.countrycode || "").toUpperCase();
-      const type = [props.osm_value, props.type].find((value) => Object.hasOwn(typePriority, value));
-      if (!type || (wantCC && country !== wantCC)
-        || !validCoordinates(f.geometry?.coordinates?.[1], f.geometry?.coordinates?.[0])) {
-        return { feature: f, score: -1 };
-      }
-      const name = geoCore(String(props.name || ""));
-      return { feature: f, score: typePriority[type] + (name === requestedName ? 20 : 0) };
-    });
-
-    // Sort by score descending
-    scored.sort((a, b) => b.score - a.score);
-
-    // Find best valid result
-    const best = scored.find((s) => s.score > 0);
-    if (!best) return null;
-
-    const f = best.feature;
-    const props = f.properties || {};
-    const coords = f.geometry?.coordinates;
-
-    if (!coords) return null;
-
-    // Build display name with country context
-    const state = props.state ? `, ${props.state}` : "";
-    const country = props.country ? ` (${props.country})` : "";
-    const displayName = `${props.name || city}${state}${country}`;
-
-    return {
-      lat: coords[1],
-      lng: coords[0],
-      displayName,
-    };
-  } catch {
-    return null;
+  // Check content-type before parsing JSON
+  const contentType = resp.headers.get("content-type") || "";
+  if (!contentType.includes("json")) {
+    console.warn(`[Photon] Non-JSON response (content-type: ${contentType}, status: ${resp.status}) for city: ${city}`);
+    throw new SourceError("Photon: не JSON", { kind: "temporary", source: "Photon" });
   }
+
+  let data: any;
+  try {
+    data = await resp.json();
+  } catch (parseErr) {
+    console.warn(`[Photon] JSON parse error for city: ${city}`, parseErr);
+    throw new SourceError("Photon: пошкоджений JSON", { kind: "temporary", source: "Photon" });
+  }
+
+  const features = data?.features;
+  if (!Array.isArray(features)) throw new SourceError("Photon: неочікувана відповідь", { kind: "temporary", source: "Photon" });
+  if (features.length === 0) return null;
+
+  // Priority order for settlement types (higher = better)
+  const typePriority: Record<string, number> = {
+    city: 10,
+    town: 8,
+    municipality: 7,
+    borough: 6,
+    village: 5,
+    suburb: 4,
+    hamlet: 3,
+    neighbourhood: 2,
+    quarter: 2,
+    district: 1,
+  };
+
+  const wantCC = (countryCode || "").toUpperCase();
+  const requestedName = geoCore(city);
+
+  const scored = features.map((f: any) => {
+    const props = f?.properties || {};
+    const country = String(props.countrycode || "").toUpperCase();
+    const type = [props.osm_value, props.type].find((value) => Object.hasOwn(typePriority, value));
+    if (!type || (wantCC && country !== wantCC)
+      || !validCoordinates(f.geometry?.coordinates?.[1], f.geometry?.coordinates?.[0])) {
+      return { feature: f, score: -1 };
+    }
+    const name = geoCore(String(props.name || ""));
+    return { feature: f, score: typePriority[type] + (name === requestedName ? 20 : 0) };
+  });
+
+  // Sort by score descending
+  scored.sort((a, b) => b.score - a.score);
+
+  // Find best valid result
+  const best = scored.find((s) => s.score > 0);
+  if (!best) return null;
+
+  const f = best.feature;
+  const props = f.properties || {};
+  const coords = f.geometry?.coordinates;
+
+  if (!coords) return null;
+
+  // Build display name with country context
+  const state = props.state ? `, ${props.state}` : "";
+  const country = props.country ? ` (${props.country})` : "";
+  const displayName = `${props.name || city}${state}${country}`;
+
+  return {
+    lat: coords[1],
+    lng: coords[0],
+    displayName,
+  };
 }
 
 // Normalize a place name to its bare core (first comma-segment, lowercased,
@@ -1020,112 +1026,110 @@ function geoCore(s: string): string {
 }
 
 async function geocodeNominatim(city: string, countryCode: string): Promise<GeoCoords | null> {
-  try {
-    // Detect Cyrillic for language/country preference
-    const isCyrillic = /[а-яА-ЯёЁіІїЇєЄґҐ]/.test(city);
-    const lang = isCyrillic ? "uk,en" : "en";
+  // Detect Cyrillic for language/country preference
+  const isCyrillic = /[а-яА-ЯёЁіІїЇєЄґҐ]/.test(city);
+  const lang = isCyrillic ? "uk,en" : "en";
 
-    // Request more results for better filtering
-    let url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(city)}&limit=10&addressdetails=1&accept-language=${lang}`;
+  // Request more results for better filtering
+  let url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(city)}&limit=10&addressdetails=1&accept-language=${lang}`;
 
-    const cc = countryCode.toLowerCase().trim();
-    if (cc) url += `&countrycodes=${encodeURIComponent(cc)}`;
+  const cc = countryCode.toLowerCase().trim();
+  if (cc) url += `&countrycodes=${encodeURIComponent(cc)}`;
 
-    const resp = await fetch(url, {
-      headers: {
-        "User-Agent": "LeadFinder/1.1 (+https://github.com/bogdanlytvin-ctrl/scanner-sites)",
-      },
-      signal: AbortSignal.timeout(5000),
-    });
+  const resp = await fetch(url, {
+    headers: {
+      "User-Agent": "LeadFinder/1.1 (+https://github.com/bogdanlytvin-ctrl/scanner-sites)",
+    },
+    signal: AbortSignal.timeout(5000),
+  });
 
-    // Nominatim returns 403 when rate-limited
-    if (!resp.ok) return null;
+  // Nominatim returns 403 when rate-limited
+  if (!resp.ok) throw httpFailure("Nominatim", resp, [403]);
 
-    // Check content-type before parsing JSON
-    const contentType = resp.headers.get("content-type") || "";
-    if (!contentType.includes("json")) {
-      console.warn(`[Nominatim] Non-JSON response (content-type: ${contentType}, status: ${resp.status}) for city: ${city}`);
-      return null;
-    }
-
-    let data: any;
-    try {
-      data = await resp.json();
-    } catch (parseErr) {
-      console.warn(`[Nominatim] JSON parse error for city: ${city}`, parseErr);
-      return null;
-    }
-
-    if (!Array.isArray(data) || data.length === 0) return null;
-
-    // Priority: city with class=place > administrative boundary > town/village
-    const typePriority: Record<string, number> = {
-      city: 10,
-      town: 7,
-      village: 5,
-      municipality: 6,
-      borough: 4,
-      hamlet: 3,
-      suburb: 2,
-      neighbourhood: 2,
-      quarter: 2,
-      district: 2,
-    };
-    // Sub-city subdivisions: a same-named suburb/neighbourhood must not outrank
-    // the actual city (e.g. a "São Paulo" suburb in Pará vs. the megacity, which
-    // OSM tags as an administrative boundary with no place-bonus).
-    const subCityTypes = new Set([
-      "suburb", "neighbourhood", "quarter", "locality", "city_block", "allotments",
-    ]);
-    const qCore = geoCore(city);
-
-    const scored = data.map((r: any) => {
-      const type = String(r.addresstype || r.type || "").toLowerCase();
-      const cls = String(r.category || r.class || "");
-      const country = String(r.address?.country_code || "").toLowerCase();
-      const isSettlement = (cls === "place" || cls === "boundary") && typePriority[type];
-
-      // Never use a region, venue or other non-settlement as the city centre.
-      if (!isSettlement || (cc && country && cc !== country)
-        || !validCoordinates(parseFloat(r.lat), parseFloat(r.lon))) {
-        return { result: r, score: -999 };
-      }
-
-      let score = typePriority[type] || 0;
-
-      // Bonus for class=place
-      if (cls === "place") score += 5;
-
-      // Bonus for importance
-      score += (r.importance || 0) * 10;
-
-      // Demote sub-city subdivisions so a same-named city wins over a suburb.
-      if (subCityTypes.has(type)) score -= 7;
-
-      // Strong reward for an exact name match so a high-importance *different*
-      // place can't outrank the real city (e.g. "Amsterdam" → New York).
-      const rCore = geoCore(r.display_name || r.name || "");
-      if (qCore && rCore === qCore) score += 12;
-
-      return { result: r, score };
-    });
-
-    scored.sort((a, b) => b.score - a.score);
-
-    const best = scored.find((s) => s.score > 0);
-    if (!best) return null;
-
-    const result = best.result;
-    const lat = parseFloat(result.lat);
-    const lng = parseFloat(result.lon);
-    return {
-      lat,
-      lng,
-      displayName: result.display_name || city,
-    };
-  } catch {
-    return null;
+  // Check content-type before parsing JSON
+  const contentType = resp.headers.get("content-type") || "";
+  if (!contentType.includes("json")) {
+    console.warn(`[Nominatim] Non-JSON response (content-type: ${contentType}, status: ${resp.status}) for city: ${city}`);
+    throw new SourceError("Nominatim: не JSON", { kind: "temporary", source: "Nominatim" });
   }
+
+  let data: any;
+  try {
+    data = await resp.json();
+  } catch (parseErr) {
+    console.warn(`[Nominatim] JSON parse error for city: ${city}`, parseErr);
+    throw new SourceError("Nominatim: пошкоджений JSON", { kind: "temporary", source: "Nominatim" });
+  }
+
+  // Only a real empty list means "no such place".
+  if (!Array.isArray(data) || (data.length && !data.some(r => Math.abs(parseFloat(r?.lat)) <= 90 && Math.abs(parseFloat(r?.lon)) <= 180))) throw new SourceError("Nominatim: неочікувана відповідь", { kind: "temporary", source: "Nominatim" });
+  if (data.length === 0) return null;
+
+  // Priority: city with class=place > administrative boundary > town/village
+  const typePriority: Record<string, number> = {
+    city: 10,
+    town: 7,
+    village: 5,
+    municipality: 6,
+    borough: 4,
+    hamlet: 3,
+    suburb: 2,
+    neighbourhood: 2,
+    quarter: 2,
+    district: 2,
+  };
+  // Sub-city subdivisions: a same-named suburb/neighbourhood must not outrank
+  // the actual city (e.g. a "São Paulo" suburb in Pará vs. the megacity, which
+  // OSM tags as an administrative boundary with no place-bonus).
+  const subCityTypes = new Set([
+    "suburb", "neighbourhood", "quarter", "locality", "city_block", "allotments",
+  ]);
+  const qCore = geoCore(city);
+
+  const scored = data.map((r: any) => {
+    const type = String(r.addresstype || r.type || "").toLowerCase();
+    const cls = String(r.category || r.class || "");
+    const country = String(r.address?.country_code || "").toLowerCase();
+    const isSettlement = (cls === "place" || cls === "boundary") && typePriority[type];
+
+    // Never use a region, venue or other non-settlement as the city centre.
+    if (!isSettlement || (cc && country && cc !== country)
+      || !validCoordinates(parseFloat(r.lat), parseFloat(r.lon))) {
+      return { result: r, score: -999 };
+    }
+
+    let score = typePriority[type] || 0;
+
+    // Bonus for class=place
+    if (cls === "place") score += 5;
+
+    // Bonus for importance
+    score += (r.importance || 0) * 10;
+
+    // Demote sub-city subdivisions so a same-named city wins over a suburb.
+    if (subCityTypes.has(type)) score -= 7;
+
+    // Strong reward for an exact name match so a high-importance *different*
+    // place can't outrank the real city (e.g. "Amsterdam" → New York).
+    const rCore = geoCore(r.display_name || r.name || "");
+    if (qCore && rCore === qCore) score += 12;
+
+    return { result: r, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const best = scored.find((s) => s.score > 0);
+  if (!best) return null;
+
+  const result = best.result;
+  const lat = parseFloat(result.lat);
+  const lng = parseFloat(result.lon);
+  return {
+    lat,
+    lng,
+    displayName: result.display_name || city,
+  };
 }
 
 // ─── Main search function ───────────────────────────────────
@@ -1506,7 +1510,8 @@ async function fetchFromEndpoint(endpoint: string, query: string): Promise<any[]
     body: `data=${encodeURIComponent(query)}`,
     signal: AbortSignal.timeout(PER_REQUEST_TIMEOUT_MS),
   });
-  if (!response.ok || !response.headers.get("content-type")?.includes("json")) {
+  if (!response.ok) throw httpFailure("Overpass", response);
+  if (!response.headers.get("content-type")?.includes("json")) {
     throw new Error("Сервіс Overpass тимчасово недоступний.");
   }
   const data = await response.json();
@@ -1532,17 +1537,19 @@ async function executeQuery(query: string): Promise<any[]> {
     return edge;
   }
 
+  const failures: unknown[] = [];
   for (const endpoint of OVERPASS_ENDPOINTS) {
     try {
       const elements = await fetchFromEndpoint(endpoint, query);
       setCachedOverpass(query, elements);
       await setCachedEdge(query, elements);
       return elements;
-    } catch {
+    } catch (error) {
       // Try the other full-planet service only after the first failed.
+      failures.push(error);
     }
   }
-  throw new Error("Джерело OpenStreetMap тимчасово недоступне. Повторіть пошук пізніше.");
+  throw combineFailures("Джерело OpenStreetMap тимчасово недоступне. Повторіть пошук пізніше.", "Overpass", failures);
 }
 
 // ─── Parse results ──────────────────────────────────────────

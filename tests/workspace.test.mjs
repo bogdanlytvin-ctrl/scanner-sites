@@ -1,26 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { storage } from "./support.mjs";
 import { Workspace, workspaceRequest } from "../worker/workspace.js";
 
-function storage() {
-  const db = new DatabaseSync(":memory:");
-  return {
-    sql: {
-      exec(query, ...args) {
-        const stmt = db.prepare(query);
-        const rows = stmt.all(...args);
-        return { toArray: () => rows, one: () => rows[0] };
-      },
-    },
-    setAlarm(time) {
-      this.due = time;
-    },
-    deleteAlarm() {
-      this.due = null;
-    },
-  };
-}
 const site = {
   name: "Clinic",
   osmId: "node/42",
@@ -250,7 +232,7 @@ test("offer drafts: Claude text when available, a template otherwise, kept acros
   assert.deepEqual(facts.gaps, [{ label: "Немає онлайн-запису", strong: true }]);
 
   writerUp = false;
-  snap = await (await workspaceRequest(makeReq({ action: "draft", id }, cookie), ns)).json();
+  snap = await (await workspaceRequest(makeReq({ action: "draft", id, revision: snap.leads[0].draft.revision }, cookie), ns)).json();
   assert.equal(snap.leads[0].draft.source, "template");
   assert.match(snap.leads[0].draft.text, /Немає онлайн-запису/);
   assert.match(snap.leads[0].draft.text, /\[Ваше ім'я\], \[телефон\]/);
@@ -263,8 +245,8 @@ test("offer drafts: Claude text when available, a template otherwise, kept acros
 
   const missing = await workspaceRequest(makeReq({ action: "draft", id: "nope" }, cookie), ns);
   assert.equal(missing.status, 404);
-  for (let i = 0; i < 40; i++) await post(w, { action: "draft", id });
-  const capped = await post(w, { action: "draft", id });
+  for (let i = 0; i < 40; i++) await post(w, { action: "draft", id, revision: w.leadRow(id).draft.revision });
+  const capped = await post(w, { action: "draft", id, revision: w.leadRow(id).draft.revision });
   assert.equal(capped.status, 429);
 });
 
@@ -388,6 +370,7 @@ test("report page escapes everything, accepts only image data, and explains find
   assert.match(html, /href="https:\/\/t\.me\/bogdan_web"/);
   assert.match(REPORT_HEADERS["Content-Security-Policy"], /default-src 'none'/);
   assert.equal(REPORT_HEADERS["X-Robots-Tag"], "noindex, nofollow");
+  assert.match(REPORT_HEADERS["Cache-Control"], /no-store/);
   const noSite = renderReport({ name: "Ромашка", kind: "no-site", summary: "На карті не вказано власного сайту компанії.", checkedAt: "2026-11-22T10:00:00Z" });
   assert.match(noSite, /У компанії немає власного сайту/);
 });
@@ -455,4 +438,320 @@ test("CSV cells: formula tricks are neutralised, plain phones are not", async ()
   assert.match(row, /^'\+cmd\|' \/C calc'!A0,/);
   assert.match(row, /,'-2\+3,/);
   assert.match(row, /,'@SUM\(1\),/);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function reportsFixture() {
+  const other = { ...site, osmId: "node/43", name: "Other Clinic", website: "https://other.example" };
+  const services = { discoverBusinessesAt: async () => ({ businesses: [site, other], source: "Fixture" }) };
+  const { objects, ns } = environment(services);
+  const admin = ns.getByName("admission");
+  const dispatch = async (path, payload) => (await admin.fetch("https://internal" + path, {
+    method: "POST", body: JSON.stringify(payload),
+  })).ok;
+  services.reportStore = dispatch;
+  const result = await workspaceRequest(makeReq(params), ns);
+  const { campaigns: [campaign] } = await result.json();
+  const [key, workspace] = [...objects].find(([name]) => name.startsWith("user:"));
+  await tick(workspace, campaign.id);
+  await tick(workspace, campaign.id);
+  await tick(workspace, campaign.id);
+  return {
+    workspace, services: workspace.services, dispatch, campaign, ids: [site, other].map(b => campaign.id + "/" + b.osmId),
+    restart() {
+      const restarted = new Workspace(objects.get(key).store, workspace.services);
+      objects.set(key, restarted);
+      return restarted;
+    },
+    readReport: async token => (await admin.fetch("https://internal/report-get", { method: "POST", body: token })).status,
+  };
+}
+
+test("failed report revocation keeps the link until a confirmed retry", async () => {
+  const { workspace, services, dispatch, ids: [id], readReport, restart } = await reportsFixture();
+  assert.equal((await post(workspace, { action: "report", id })).status, 200);
+  const { token } = workspace.leadRow(id).report;
+  services.reportStore = async () => { throw new Error("unavailable"); };
+  assert.equal((await post(workspace, { action: "report-delete", id })).status, 502);
+  assert.equal(workspace.leadRow(id).report.token, token);
+  assert.equal(await readReport(token), 200);
+  services.reportStore = dispatch;
+  const resumed = restart();
+  assert.equal((await post(resumed, { action: "report-delete", id })).status, 200);
+  assert.equal((await post(resumed, { action: "report-delete", id })).status, 200);
+  assert.equal(resumed.leadRow(id).report, undefined);
+  assert.equal(await readReport(token), 404);
+});
+
+test("replacement leaves the old link live on a failed or unconfirmed write", async () => {
+  const { workspace, services, dispatch, ids: [id], readReport, restart } = await reportsFixture();
+  assert.equal((await post(workspace, { action: "report", id })).status, 200);
+  const old = workspace.leadRow(id).report.token;
+  const attempted = [];
+  services.reportStore = async (path, payload) => {
+    assert.equal(path, "/report-put", "do not delete the old report first");
+    attempted.push(payload.token);
+    return false;
+  };
+  assert.equal((await post(workspace, { action: "report", id })).status, 502);
+  assert.equal(workspace.leadRow(id).report.token, old);
+  assert.equal(await readReport(old), 200);
+  services.reportStore = async (path, payload) => {
+    assert.equal(path, "/report-put");
+    attempted.push(payload.token);
+    assert.equal(await dispatch(path, payload), true);
+    throw new Error("confirmation lost after writing");
+  };
+  const resumed = restart();
+  assert.equal((await post(resumed, { action: "report", id })).status, 502);
+  assert.equal(resumed.leadRow(id).report.token, old);
+  assert.equal(await readReport(old), 200);
+  assert.equal(attempted.length, 2);
+  assert.equal(attempted[0], attempted[1]);
+  assert.equal(await readReport(attempted[0]), 200);
+  services.reportStore = dispatch;
+  assert.equal((await post(resumed, { action: "report", id })).status, 200);
+  assert.equal(resumed.leadRow(id).report.token, attempted[0]);
+  assert.equal(await readReport(attempted[0]), 200);
+  assert.equal(await readReport(old), 404);
+});
+
+test("retrying a partially acknowledged replacement retires the previous link once", async () => {
+  const { workspace, services, dispatch, ids: [id], readReport, restart } = await reportsFixture();
+  assert.equal((await post(workspace, { action: "report", id })).status, 200);
+  const old = workspace.leadRow(id).report.token;
+  services.reportStore = async (path, payload) => path !== "/report-del" && dispatch(path, payload);
+  assert.equal((await post(workspace, { action: "report", id })).status, 502);
+  const active = workspace.leadRow(id).report.token;
+  assert.notEqual(active, old);
+  assert.equal(await readReport(active), 200);
+  assert.equal(await readReport(old), 200);
+  services.reportStore = async (path, payload) => {
+    assert.equal(path, "/report-del");
+    return dispatch(path, payload);
+  };
+  const resumed = restart();
+  assert.equal((await post(resumed, { action: "report", id })).status, 200);
+  assert.equal(resumed.leadRow(id).report.token, active);
+  assert.equal(await readReport(old), 404);
+});
+
+test("revocation preserves concurrent notes, status and history and serializes report operations", { timeout: 2000 }, async () => {
+  const { workspace, services, dispatch, campaign, ids: [id] } = await reportsFixture();
+  await post(workspace, { action: "report", id });
+  const entered = deferred(), release = deferred();
+  let hold = true;
+  services.reportStore = async (path, payload) => {
+    if (hold) {
+      hold = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return dispatch(path, payload);
+  };
+  const revocation = post(workspace, { action: "report-delete", id });
+  await entered.promise;
+  try {
+    assert.equal((await post(workspace, { action: "report", id })).status, 409);
+    assert.equal((await post(workspace, { action: "delete", id: campaign.id })).status, 409);
+    await post(workspace, { action: "status", id, status: "contacted", notes: "Нова нотатка" });
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await revocation).status, 200);
+  const updated = workspace.leadRow(id);
+  assert.equal(updated.report, undefined);
+  assert.equal(updated.notes, "Нова нотатка");
+  assert.equal(updated.status, "contacted");
+  assert.deepEqual(updated.history.map(item => item.status), ["contacted"]);
+});
+
+test("campaign deletion keeps all local data if the report batch is not acknowledged", async () => {
+  const { workspace, services, dispatch, campaign, ids, readReport, restart } = await reportsFixture();
+  for (const id of ids) await post(workspace, { action: "report", id });
+  const tokens = ids.map(id => workspace.leadRow(id).report.token);
+  services.reportStore = async (path, payload) => {
+    assert.equal(await dispatch(path, payload), true);
+    throw new Error("response lost after revocation");
+  };
+  assert.equal((await post(workspace, { action: "delete", id: campaign.id })).status, 502);
+  assert.ok(workspace.get(campaign.id));
+  assert.deepEqual(ids.map(id => workspace.leadRow(id).report.token), tokens);
+  assert.deepEqual(await Promise.all(tokens.map(readReport)), [404, 404]);
+  services.reportStore = dispatch;
+  const resumed = restart();
+  assert.equal((await post(resumed, { action: "delete", id: campaign.id })).status, 200);
+  assert.equal(resumed.get(campaign.id), null);
+  assert.deepEqual(ids.map(id => resumed.leadRow(id)), [null, null]);
+});
+
+test("an unconfirmed first publication can be revoked without allowing a late write", async () => {
+  const { workspace, services, dispatch, ids: [id], readReport } = await reportsFixture();
+  let pending;
+  services.reportStore = async (path, payload) => {
+    pending = payload;
+    assert.equal(await dispatch(path, payload), true);
+    return false;
+  };
+  assert.equal((await post(workspace, { action: "report", id })).status, 502);
+  const { leads } = await workspace.snapshot().json();
+  assert.equal(leads.find(lead => lead.id === id).reportPending, "publish");
+  assert.ok(!JSON.stringify(leads).includes(pending.token), "pending tokens stay server-side");
+  services.reportStore = dispatch;
+  assert.equal((await post(workspace, { action: "report-delete", id })).status, 200);
+  assert.equal(await readReport(pending.token), 404);
+  assert.equal(await dispatch("/report-put", pending), false);
+  assert.equal(await readReport(pending.token), 404);
+});
+test("regrouping preserves branch cards with independent drafts, reports and history", async () => {
+  for (const kind of ["draft", "report", "history"]) {
+    const { workspace, campaign, ids: [id, branchId], readReport } = await reportsFixture();
+    if (kind === "history") {
+      await post(workspace, { action: "status", id: branchId, status: "contacted" });
+      await post(workspace, { action: "status", id: branchId, status: "new" });
+    } else {
+      await post(workspace, { action: kind, id: branchId });
+    }
+    const previous = workspace.leadRow(branchId);
+    assert.equal(previous.status, "new");
+    assert.equal(previous.notes || "", "");
+    assert.ok(previous[kind]);
+    workspace.services.discoverBusinessesAt = async () => ({
+      businesses: [site, { ...site, osmId: "node/43" }], source: "Fixture",
+    });
+    await workspace.discover(workspace.get(campaign.id));
+    assert.ok(workspace.leadRow(id));
+    assert.deepEqual(workspace.leadRow(branchId), previous, kind);
+    if (previous.report) assert.equal(await readReport(previous.report.token), 200);
+  }
+});
+
+test("finishing a check or discovery respects the most recent cadence", { timeout: 2000 }, async () => {
+  const { workspace, campaign } = await reportsFixture();
+  const assessmentReady = deferred(), assessmentEntered = deferred();
+  workspace.services.assessLead = async () => {
+    assessmentEntered.resolve();
+    return assessmentReady.promise;
+  };
+  const c = workspace.get(campaign.id);
+  workspace.save({ ...c, phase: "checking", queue: [site] }, Date.now());
+  const checking = workspace.checkOne(workspace.get(campaign.id));
+  await assessmentEntered.promise;
+  await post(workspace, { action: "cadence", id: c.id, cadence: "manual" });
+  assessmentReady.resolve(assessment);
+  await checking;
+  assert.equal(workspace.get(c.id).cadence, "manual");
+  assert.equal(workspace.get(c.id).nextAt, null);
+
+  const discoveryReady = deferred(), discoveryEntered = deferred();
+  workspace.services.discoverBusinessesAt = async () => {
+    discoveryEntered.resolve();
+    return discoveryReady.promise;
+  };
+  const discovering = workspace.discover(workspace.get(c.id));
+  await discoveryEntered.promise;
+  await post(workspace, { action: "cadence", id: c.id, cadence: "weekly" });
+  discoveryReady.resolve({ businesses: [], source: "Fixture" });
+  await discovering;
+  assert.equal(workspace.get(c.id).cadence, "weekly");
+  assert.ok(Date.parse(workspace.get(c.id).nextAt) > Date.now() + 6 * 86_400_000);
+});
+
+test("a manual draft edit survives a late generator response and is versioned", { timeout: 2000 }, async () => {
+  const { workspace, ids: [id] } = await reportsFixture();
+  await post(workspace, { action: "draft", id });
+  const previous = workspace.leadRow(id).draft.revision;
+  const entered = deferred(), result = deferred();
+  workspace.services.writeOffer = async () => {
+    entered.resolve();
+    return result.promise;
+  };
+  const generating = post(workspace, { action: "draft", id, revision: previous });
+  await entered.promise;
+  try {
+    assert.equal((await post(workspace, { action: "draft-save", id, text: "Ручна редакція", revision: previous })).status, 200);
+    assert.equal((await post(workspace, { action: "draft-save", id, text: "Застаріла редакція", revision: previous })).status, 409);
+  } finally {
+    result.resolve({ subject: "test", text: "Delayed response" });
+  }
+  assert.equal((await generating).status, 409);
+  await workspace.checkOne({ ...workspace.get(workspace.leadRow(id).campaignId), queue: [site], checked: 0 });
+  assert.equal(workspace.leadRow(id).draft.text, "Ручна редакція");
+});
+
+test("saving just a note cannot revert a newer status or silently overwrite another note", async () => {
+  const { workspace, ids: [id] } = await reportsFixture();
+  await post(workspace, { action: "status", id, status: "contacted" });
+  assert.equal((await post(workspace, { action: "note", id, notes: "Нотатка", previous: "" })).status, 200);
+  assert.equal((await post(workspace, { action: "note", id, notes: "Застаріла нотатка", previous: "" })).status, 409);
+  const lead = workspace.leadRow(id);
+  assert.equal(lead.notes, "Нотатка");
+  assert.equal(lead.status, "contacted");
+  assert.deepEqual(lead.history.map(item => item.status), ["contacted"]);
+});
+
+test("retry after a lost browser response retains the published token and stale revocation is rejected", async () => {
+  const { workspace, ids: [id], readReport } = await reportsFixture();
+  const initialRequest = { action: "report", id, previousToken: null };
+  assert.equal((await post(workspace, initialRequest)).status, 200);
+  const initial = workspace.leadRow(id).report.token;
+  assert.equal((await post(workspace, initialRequest)).status, 200);
+  assert.equal(workspace.leadRow(id).report.token, initial);
+  const replacing = { action: "report", id, previousToken: initial };
+  assert.equal((await post(workspace, replacing)).status, 200);
+  const current = workspace.leadRow(id).report.token;
+  assert.notEqual(current, initial);
+  assert.equal((await post(workspace, replacing)).status, 200);
+  assert.equal(workspace.leadRow(id).report.token, current);
+  assert.equal((await post(workspace, { action: "report-delete", id, previousToken: initial })).status, 409);
+  assert.equal(await readReport(current), 200);
+});
+
+test("legacy reports remain readable and a batch containing a foreign report does not revoke any", async () => {
+  const legacy = storage();
+  legacy.sql.exec("CREATE TABLE reports (token TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL)");
+  const mine = "a".repeat(32), foreign = "b".repeat(32);
+  const owner = "1".repeat(64);
+  for (const [token, createdBy] of [[mine, owner], [foreign, "2".repeat(64)]]) {
+    legacy.sql.exec("INSERT INTO reports VALUES(?,?,?,?)", token, createdBy, JSON.stringify({ v: 1 }), Date.now());
+  }
+  const directory = new Workspace(legacy, {});
+  const read = token => directory.fetch(new Request("https://internal/report-get", { method: "POST", body: token }));
+  const revoke = tokens => directory.fetch(new Request("https://internal/report-del", {
+    method: "POST", body: JSON.stringify({ tokens, owner }),
+  }));
+  assert.equal((await read(mine)).status, 200);
+  assert.equal((await revoke([mine, foreign])).status, 403);
+  assert.equal((await read(mine)).status, 200);
+  assert.equal((await revoke([mine])).status, 200);
+  assert.equal((await read(mine)).status, 404);
+  assert.equal((await read(foreign)).status, 200);
+});
+
+test("a stale tab cannot replace a saved letter or spend a generation", async () => {
+  const { workspace, ids: [id] } = await reportsFixture();
+  let writes = 0;
+  workspace.services.writeOffer = async () => { writes++; return { subject: "S", text: "Letter " + writes }; };
+  assert.equal((await post(workspace, { action: "draft", id })).status, 200);
+  const stale = workspace.leadRow(id).draft.revision;
+  assert.equal((await post(workspace, { action: "draft-save", id, text: "Моя правка", revision: stale })).status, 200);
+  for (const revision of [stale, undefined, null]) {
+    const answer = await post(workspace, { action: "draft", id, revision });
+    assert.equal(answer.status, 409);
+    assert.match((await answer.json()).error, /іншій вкладці/);
+  }
+  assert.deepEqual([workspace.leadRow(id).draft.text, writes], ["Моя правка", 1]);
+  const current = workspace.leadRow(id).draft.revision;
+  assert.equal((await post(workspace, { action: "draft", id, revision: current })).status, 200);
+  assert.equal(workspace.leadRow(id).draft.text, "Letter 2");
+  // Letters written by the previous release have no revision: the page names their date.
+  const lead = workspace.leadRow(id);
+  delete lead.draft.revision;
+  workspace.saveLead(lead);
+  assert.equal((await post(workspace, { action: "draft", id, revision: lead.draft.at })).status, 200);
 });

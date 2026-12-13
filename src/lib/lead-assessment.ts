@@ -1,9 +1,14 @@
 import * as cheerio from "cheerio/slim";
+import { SourceError, httpFailure, parseRetryAfter } from "./failures";
 import { safeFetch } from "./ssrf";
 
 export type LeadService = "website" | "booking";
 
 export interface LeadAssessment {
+  /** Set when the page could not be read: not a conclusion, must not replace an earlier one. Never stored. */
+  incomplete?: "busy" | "unreadable";
+  /** How long a busy site asked us to wait. Never stored. */
+  retryAfterMs?: number;
   priority: "high" | "review" | "low";
   confidence: "verified" | "partial" | "unknown";
   checkedAt: string;
@@ -31,6 +36,8 @@ export type ProbeResult = { score: number | null; lcp?: string | null; screensho
 export type AssessOptions = {
   pageSpeedKey?: string;
   probe?: (url: string) => Promise<ProbeResult | null>;
+  /** Wraps every call to a limited service so the caller can reserve, count and refuse it. */
+  measure?: <T>(resource: "probe" | "pagespeed", call: () => Promise<T>) => Promise<T>;
   /** Domain registration expiry (RDAP); see domainExpiry. */
   domainInfo?: (host: string) => Promise<string | null>;
   /** "Today" for expiry maths (tests). */
@@ -380,13 +387,15 @@ function siteGaps(page: NonNullable<PageReading["page"]>, finalUrl: string, ms: 
   return gaps;
 }
 
-type PageReading = { url: string; status: number; page: ReturnType<typeof parsePage> | null; refused?: boolean; placeholder?: "parked" | "unconfigured"; ms?: number; bytes?: number };
+type PageReading = { url: string; status: number; page: ReturnType<typeof parsePage> | null; refused?: boolean; placeholder?: "parked" | "unconfigured"; ms?: number; bytes?: number; retryAfterMs?: number };
 
 /** No answer at all (DNS/connection failure, timeout) or an origin-down error. 503/429 are skipped: anti-bot walls use them. */
 function looksDead(r: PageReading): boolean {
   if (r.refused) return false;
   return r.status === 0 || [404, 410, 500, 502, 504].includes(r.status) || (r.status >= 520 && r.status <= 530);
 }
+// The site itself asked to wait. A plain 503 says nothing of the kind and is checked like any other answer.
+const asksToWait = (r: PageReading) => r.status === 429 || (r.status === 503 && r.retryAfterMs !== undefined);
 const statusLabel = (r: PageReading) => (r.status ? "HTTP " + r.status : "немає відповіді");
 
 async function readPage(url: string, statusOnly = false, timeout = 7500): Promise<PageReading> {
@@ -399,6 +408,7 @@ async function readPage(url: string, statusOnly = false, timeout = 7500): Promis
     });
     result.url = response.url || url;
     result.status = response.status;
+    result.retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
     result.ms = Date.now() - started;
     const isHtml = /text\/html|application\/xhtml\+xml/i.test(response.headers.get("content-type") || "");
     if (statusOnly || !isHtml) {
@@ -494,20 +504,18 @@ async function dnsStatus(host: string): Promise<"missing" | "dead-dns" | "ok" | 
 }
 
 /** Google PageSpeed Insights (mobile). Needs an API key: the keyless quota is shared worldwide and is usually exhausted. */
-async function pageSpeed(url: string, key: string): Promise<{ score: number; lcp: string } | null> {
-  try {
-    const api = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
-    api.searchParams.set("url", url);
-    api.searchParams.set("strategy", "mobile");
-    api.searchParams.set("category", "performance");
-    api.searchParams.set("key", key);
-    const response = await fetch(api, { signal: AbortSignal.timeout(60_000) });
-    if (!response.ok) return null;
-    const data = await response.json() as any;
-    const score = data?.lighthouseResult?.categories?.performance?.score;
-    if (typeof score !== "number") return null;
-    return { score: Math.round(score * 100), lcp: data.lighthouseResult.audits?.["largest-contentful-paint"]?.displayValue || "" };
-  } catch { return null; }
+async function pageSpeed(url: string, key: string): Promise<{ score: number; lcp: string }> {
+  const api = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
+  api.searchParams.set("url", url);
+  api.searchParams.set("strategy", "mobile");
+  api.searchParams.set("category", "performance");
+  api.searchParams.set("key", key);
+  const response = await fetch(api, { signal: AbortSignal.timeout(60_000) });
+  if (!response.ok) throw httpFailure("pagespeed", response);
+  const data = await response.json() as any;
+  const score = data?.lighthouseResult?.categories?.performance?.score;
+  if (typeof score !== "number") throw new SourceError("pagespeed: без оцінки", { kind: "temporary", source: "pagespeed" });
+  return { score: Math.round(score * 100), lcp: data.lighthouseResult.audits?.["largest-contentful-paint"]?.displayValue || "" };
 }
 
 export async function assessLead(candidate: Candidate & { branches?: number }, service: LeadService, options: AssessOptions = {}): Promise<LeadAssessment> {
@@ -574,7 +582,8 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   if ((reading.status === 404 || reading.status === 410) && reading.url !== root) {
     const rootReading = await readPage(root);
     assessment.evidence.push({ label: "Посилання з карти не існує; головна сайту · " + statusLabel(rootReading), url: rootReading.url });
-    if (rootReading.status >= 200 && rootReading.status < 300) reading = rootReading;
+    // A home page that asks to wait decides too: the check stops there and is repeated later.
+    if ((rootReading.status >= 200 && rootReading.status < 300) || asksToWait(rootReading)) reading = rootReading;
   }
   if (looksDead(reading)) {
     // Full second read: after a transient failure it gives a page we can still assess.
@@ -611,7 +620,7 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
         assessment.evidence.push({ label: "Та сама адреса по http:// · HTTP " + plain.status, url: plain.url });
         if (plain.url.startsWith("http://") && /^https:\/\//i.test(candidate.website.trim())) brokenCertificate = true;
         else repeat = plain;
-      }
+      } else if (asksToWait(plain)) repeat = plain;
     }
     if (looksDead(repeat)) {
       assessment.confidence = "verified";
@@ -641,18 +650,23 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   if (!page?.readable || socialDomain.test(new URL(reading.url).hostname)) {
     // Bot protection is respected, not bypassed: say so instead of a vague "unreadable".
     const wall = [401, 403, 429, 503].includes(reading.status) || page?.blocked;
+    // Nothing was learned about the site itself; a busy server is worth one more try later.
+    if (!page?.readable) assessment.incomplete = reading.status === 429 || reading.status === 503 ? "busy" : "unreadable";
+    if (assessment.incomplete === "busy") assessment.retryAfterMs = reading.retryAfterMs;
     assessment.summary = wall ? "Сайт працює, але закритий від автоматичних перевірок (захист від ботів)." : "Сторінку не вдалося прочитати достатньо для висновку.";
     assessment.suggestion = wall ? "Відкрийте сайт у браузері й перегляньте вручну." : "Перевірте сторінку пізніше або відкрийте її у браузері.";
     return assessment;
   }
   const contactLink = page.links.find(link => contactsLabel.test(link.label));
   let contactPage: PageReading | null = null;
+  let busyContact: PageReading | null = null;
   // A chain's footer may name the group while an official contact page carries
   // the individual branch phone. Only borrow contacts from the same host.
   if (contactLink && new URL(contactLink.url).hostname === new URL(reading.url).hostname
       && (!matchesBusiness(candidate, page) || (!page.contacts.length && !assessment.contact))) {
     const extra = await readPage(contactLink.url);
     if (extra.page?.readable && new URL(extra.url).hostname === new URL(reading.url).hostname) contactPage = extra;
+    else if (asksToWait(extra)) busyContact = extra;
   }
   const identityPage = matchesBusiness(candidate, page, reading.url) ? reading
     : contactPage?.page && matchesBusiness(candidate, contactPage.page) ? contactPage : null;
@@ -677,7 +691,9 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   let suggestion = "";
 
   if (action) {
-    const target = contactPage && action.url === contactLink?.url ? contactPage : await readPage(action.url, true);
+    // A contact page that was read, or asked to wait, is not requested again.
+    const known = action.url === contactLink?.url ? contactPage || busyContact : null;
+    const target = known || await readPage(action.url, true);
     assessment.evidence.push({ label: "«" + action.label + "» · " + (target.status ? "HTTP " + target.status : "відповіді немає"), url: target.url });
     if (target.status === 404 || target.status === 410) {
       const repeat = await readPage(action.url, true);
@@ -727,8 +743,16 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   let speedSource = "Google PageSpeed";
   let judged = page;
   let cert: ProbeResult["cert"] = null;
+  const measure = options.measure || (<T,>(_resource: string, call: () => Promise<T>) => call());
   if (service === "website" && options.probe) {
-    const probe = await options.probe(reading.url).catch(() => null);
+    const { probe: run } = options;
+    const probe = await measure("probe", async () => {
+      const result = await run(reading.url);
+      // An answer without any measurement is a failed check, not a site without a score.
+      if (!result || (typeof result.score !== "number" && !result.screenshot && !result.html))
+        throw new SourceError("probe: порожня відповідь", { kind: "temporary", source: "probe" });
+      return result;
+    }).catch(() => null);
     cert = probe?.cert || null;
     // Widgets, messenger and booking buttons are often added by scripts: what the browser shows counts as present.
     if (typeof probe?.html === "string" && probe.html.length > 200) {
@@ -744,7 +768,10 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       assessment.screenshot = probe.screenshot;
     if (typeof probe?.score === "number") { speed = { score: probe.score, lcp: (probe.lcp || "").replace(/\u00a0/g, " ") }; speedSource = "Перевірка в браузері"; }
   }
-  if (!speed && service === "website" && options.pageSpeedKey) speed = await pageSpeed(reading.url, options.pageSpeedKey);
+  if (!speed && service === "website" && options.pageSpeedKey) {
+    const key = options.pageSpeedKey;
+    speed = await measure("pagespeed", () => pageSpeed(reading.url, key)).catch(() => null);
+  }
   const gaps = siteGaps(judged, reading.url, reading.ms || 0, candidate.type, reading.bytes || 0, httpsWorks, judged !== page);
   const domainDate = await domainLookup;
   const dates = expiryGaps(domainDate, cert, options.now ?? Date.now());

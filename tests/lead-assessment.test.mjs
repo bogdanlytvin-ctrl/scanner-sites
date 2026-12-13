@@ -1,10 +1,7 @@
+import "./setup.mjs";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
 
-registerHooks({ resolve(specifier, context, next) {
-  return next(specifier === "./ssrf" ? "./ssrf.ts" : specifier, context);
-} });
 const { assessLead } = await import("../src/lib/lead-assessment.ts");
 const clinic = { osmId: "node/123", name: "Клініка Волошка", phone: "+380501234567", email: "", website: "https://clinic.example/" };
 // A modern baseline page: mobile viewport and a description, so only what a test adds is a gap.

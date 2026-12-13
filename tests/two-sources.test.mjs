@@ -1,13 +1,8 @@
+import { loadSearch } from "./setup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
-import { registerHooks } from "node:module";
-registerHooks({ resolve(specifier, context, next) {
-  return next(/^\.\/[\w-]+$/.test(specifier) && context.parentURL?.includes("/src/lib/") ? specifier + ".ts" : specifier, context);
-} });
-const { discoverBusinessesAt } = await import("../src/lib/osm-search.ts");
-// Own file: the tile index cache is per process, so this test sees only its own tiles.
 const readAsset = async path => new Response(await readFile(new URL("../public" + path, import.meta.url)));
 const tileOf = (cell, rows) => ({
   city: "tile:" + cell, asOf: "2026-11-19T01:48:17Z",
@@ -15,7 +10,7 @@ const tileOf = (cell, rows) => ({
 });
 
 test("OSM and Overture tiles are merged: shared places once, Overture-only places added with their own ids", async t => {
-  // Zaporizhzhia cell 47_35 (not used by other tests, so the tile cache is cold).
+  const { discoverBusinessesAt } = await loadSearch();
   const osmRows = [["n", 501, 47.8388, 35.1396, { amenity: "dentist", name: "Посмішка" }]];
   const ovRows = [
     ["o", "aaaa-1111-overture", 47.8392, 35.1397, { amenity: "dentist", healthcare: "dentist", name: 'Стоматологія "Посмішка"', phone: "+380612223344", website: "https://posmishka.zp.ua/", source: "overture" }],

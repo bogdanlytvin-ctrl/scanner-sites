@@ -37,6 +37,9 @@ export async function POST(request: NextRequest) {
 }
 
 async function generateExcel(leads: LeadBusiness[]) {
+  // A dependency of exceljs reads process.umask() while loading; Cloudflare's process stub throws there.
+  // It only matters for writing files to disk, which this route never does.
+  try { process.umask(); } catch { process.umask = () => 0o022; }
   const { default: ExcelJS } = await import("exceljs");
 
   const workbook = new ExcelJS.Workbook();

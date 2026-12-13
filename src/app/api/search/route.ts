@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { discoverBusinessesAt, geocodeCity, validCoordinates } from "@/lib/osm-search";
 import { rateLimit, clientIp } from "@/lib/rate-limit";
+import { classify } from "@/lib/failures";
+import { reserveShared } from "@/lib/shared-budget";
 
 export const maxDuration = 60; // Vercel: Overpass API can take 30+ seconds
 
@@ -18,7 +20,10 @@ export async function POST(request: NextRequest) {
         { status: 429, headers: { "Retry-After": String(rl.retryAfter) } }
       );
     }
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Некоректний запит.", businesses: [], total: 0 }, { status: 400 });
+    }
     const { city, query, maxResults = 20, radius = 10, lat, lng, displayName, country } = body;
 
     const trimmedCity = String(city || "").trim();
@@ -36,6 +41,9 @@ export async function POST(request: NextRequest) {
     }
     const parsedMax = Math.min(Math.max(parseInt(maxResults) || 20, 1), 200);
     const parsedRadius = Math.min(Math.max(parseInt(radius) || 10, 1), 50);
+
+    // Both the geocoders and the map servers are public and shared, so the whole search takes one unit.
+    await reserveShared("manual");
 
     // If the client picked a city from autocomplete it sends exact coordinates,
     // so we skip geocoding entirely (more accurate, one less round-trip).
@@ -102,8 +110,13 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Невідома помилка";
-    console.error("[Search API] Error:", message);
-    return NextResponse.json({ error: message, businesses: [], total: 0 }, { status: 503, headers: { "Retry-After": "60" } });
+    const problem = classify(error);
+    console.error("[Search API] Error:", problem.kind, problem.message);
+    const known = problem === error;
+    const payload = { error: known ? problem.message : "Пошук тимчасово недоступний. Спробуйте пізніше.", code: problem.kind, businesses: [], total: 0 };
+    if (problem.kind === "input") return NextResponse.json(payload, { status: 422 });
+    if (problem.kind === "permanent") return NextResponse.json(payload, { status: 502 });
+    const wait = Math.max(60, Math.ceil((problem.retryAfterMs || 0) / 1000));
+    return NextResponse.json(payload, { status: problem.source === "budget" && problem.kind === "quota" ? 429 : 503, headers: { "Retry-After": String(wait) } });
   }
 }

@@ -1,9 +1,11 @@
 import nextWorker from "../.open-next/worker.js";
 import { DurableObject } from "cloudflare:workers";
-import { Workspace, workspaceRequest } from "./workspace.js";
+import { Workspace, reportClient, workspaceRequest } from "./workspace.js";
 import { renderReport, REPORT_HEADERS } from "./report.js";
 import { geocodeCity, discoverBusinessesAt } from "../src/lib/osm-search.ts";
 import { assessLead, domainExpiry } from "../src/lib/lead-assessment.ts";
+import { httpFailure } from "../src/lib/failures.ts";
+import { budgetClient, parseRates } from "./usage.js";
 
 export * from "../.open-next/worker.js";
 
@@ -15,10 +17,11 @@ async function probeSite(env, url) {
     body: JSON.stringify({ url }),
     signal: AbortSignal.timeout(180_000),
   });
-  return response.ok ? response.json() : null;
+  if (!response.ok) throw httpFailure("probe", response);
+  return response.json();
 }
 
-// Offer letter drafted by Claude on the VPS (/home/claude/writer, no tools). null -> the workspace uses a template.
+// Offer letter drafted by Claude on the VPS (/home/claude/writer, no tools). A failure -> the workspace uses a template.
 async function writeOffer(env, lead) {
   const response = await fetch(env.PROBE_URL.replace(/\/$/, "") + "/write", {
     method: "POST",
@@ -26,7 +29,8 @@ async function writeOffer(env, lead) {
     body: JSON.stringify({ lead }),
     signal: AbortSignal.timeout(150_000),
   });
-  return response.ok ? response.json() : null;
+  if (!response.ok) throw httpFailure("writer", response);
+  return response.json();
 }
 
 export class LeadWorkspace extends DurableObject {
@@ -34,8 +38,9 @@ export class LeadWorkspace extends DurableObject {
     super(ctx, env);
     this.workspace = new Workspace(ctx.storage, {
       geocodeCity,
-      assessLead: (business, service) =>
+      assessLead: (business, service, measure) =>
         assessLead(business, service, {
+          measure,
           pageSpeedKey: env.GOOGLE_PAGESPEED_API_KEY,
           probe: env.PROBE_URL && env.PROBE_TOKEN ? (url) => probeSite(env, url) : undefined,
           domainInfo: domainExpiry,
@@ -50,20 +55,10 @@ export class LeadWorkspace extends DurableObject {
           ),
         ),
       // Client reports live in the shared "admission" object so a public link can find them.
-      reportStore: async (path, payload) => {
-        const result = await env.WORKSPACES.getByName("admission").fetch("https://internal" + path, {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        return result.ok;
-      },
-      reserve: async () => {
-        const result = await env.WORKSPACES.getByName("admission").fetch(
-          "https://internal/budget",
-          { method: "POST" },
-        );
-        return result.ok;
-      },
+      reportStore: reportClient(env.WORKSPACES),
+      rates: parseRates(env.COST_RATES),
+      // Shared daily budget, see worker/usage.js.
+      ...budgetClient(env.WORKSPACES),
     });
   }
 
@@ -75,7 +70,7 @@ export class LeadWorkspace extends DurableObject {
   }
 }
 
-export default {
+const worker = {
   async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
     if (pathname === "/api/workspace") {
@@ -93,3 +88,5 @@ export default {
     return nextWorker.fetch(request, env, ctx);
   },
 };
+
+export default worker;

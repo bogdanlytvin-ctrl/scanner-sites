@@ -1,6 +1,14 @@
+import { SourceError, classify, retryDelay } from "../src/lib/failures.ts";
+import { Budget, Ledger, SEARCHES_PER_DAY } from "./usage.js";
+
 // All user records live in a separate SQLite-backed Durable Object per private session.
 const LIMITS = { campaigns: 5, perRun: 12, draftsPerDay: 40, reportsPerDay: 60 };
 const REPORT_DAYS = 180;
+const REPORT_MAX_LENGTH = 600_000;
+const reportToken = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+const reportOwner = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const reportTokens = (lead) =>
+  [lead.report?.token, lead.reportJob?.token, lead.reportPrevious].filter(Boolean);
 const DAY = 86_400_000;
 const MINUTE = 60_000;
 const cookieName = "__Host-lead-workspace";
@@ -305,11 +313,30 @@ export async function workspaceRequest(request, ns) {
   return out;
 }
 
+/** Workspace side of the public reports kept in the shared "admission" object. Resolves to true only when it is certainly done. */
+export function reportClient(namespace) {
+  const send = (path, body) => namespace.getByName("admission").fetch("https://internal" + path, { method: "POST", body });
+  return async (path, payload) => {
+    if (path !== "/report-del") return (await send(path, JSON.stringify(payload))).ok;
+    const { tokens, owner } = payload;
+    const first = await send(path, JSON.stringify({ ...payload, token: tokens[0] }));
+    if (!first.ok) return false;
+    if ((await first.json()).revoked === true) return true;
+    // Mid-deploy the shared object may still run the previous release: it takes one "token" at a time
+    // and says "ok" even when nothing was deleted, so make sure every link is really closed.
+    for (const token of tokens.slice(1)) await send(path, JSON.stringify({ token, owner }));
+    for (const token of tokens) if ((await send("/report-get", token)).status !== 404) return false;
+    return true;
+  };
+}
+
 export class Workspace {
   constructor(storage, services) {
     this.store = storage;
     this.sql = storage.sql;
     this.services = services;
+    this.reportBusy = new Set();
+    this.draftBusy = new Set();
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, body TEXT NOT NULL, due INTEGER)",
     );
@@ -327,6 +354,8 @@ export class Workspace {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS reports (token TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL)",
     );
+    this.budget = new Budget(storage);
+    this.ledger = new Ledger(storage.sql);
   }
   transient(key) {
     return this.sql
@@ -385,46 +414,100 @@ export class Workspace {
         return token ? new Response(token) : failure("Недійсний код", 404);
       }
       if (path === "/report-put") {
-        const { token, owner, body: report } = JSON.parse(body);
-        if (!/^[a-f0-9]{32}$/.test(token) || typeof report !== "string" || report.length > 600_000)
-          return failure("Некоректний звіт.");
+        const { token, owner, body: report, at } = JSON.parse(body);
+        // Objects still running the previous release during a deploy send no date.
+        const created = at === undefined ? now : Date.parse(at);
+        if (!reportToken(token) || !reportOwner(owner) || typeof report !== "string" ||
+            !report || report.length > REPORT_MAX_LENGTH ||
+            !Number.isFinite(created) || created <= now - REPORT_DAYS * DAY)
+          return failure("Некоректний або прострочений звіт.");
         this.sql.exec("DELETE FROM reports WHERE created<?", now - REPORT_DAYS * DAY);
-        this.sql.exec("INSERT OR REPLACE INTO reports VALUES(?,?,?,?)", token, owner, report, now);
-        return json({ ok: true });
+        this.sql.exec("INSERT INTO reports VALUES(?,?,?,?) ON CONFLICT(token) DO NOTHING", token, owner, report, created);
+        const stored = this.sql.exec("SELECT owner, body FROM reports WHERE token=?", token).toArray()[0];
+        return stored?.owner === owner && stored.body === report
+          ? json({ ok: true }) : failure("Звіт уже відкликано або він недоступний.", 409);
       }
       if (path === "/report-get") {
-        const row = this.sql.exec("SELECT body FROM reports WHERE token=? AND created>=?", body, now - REPORT_DAYS * DAY).toArray()[0];
+        const row = this.sql.exec("SELECT body FROM reports WHERE token=? AND created>=? AND body<>''", body, now - REPORT_DAYS * DAY).toArray()[0];
         return row ? new Response(row.body, { headers: { "Content-Type": "application/json" } }) : failure("Звіт не знайдено.", 404);
       }
       if (path === "/report-del") {
-        const { token, owner } = JSON.parse(body);
-        this.sql.exec("DELETE FROM reports WHERE token=? AND owner=?", token, owner);
-        return json({ ok: true });
+        // The previous release revokes one "token" at a time.
+        const { token, tokens = [token], owner } = JSON.parse(body);
+        if (!reportOwner(owner) || !Array.isArray(tokens) || !tokens.length || !tokens.every(reportToken))
+          return failure("Некоректний запит відкликання.");
+        const list = JSON.stringify(tokens);
+        const foreign = this.sql.exec(
+          "SELECT 1 FROM reports JOIN json_each(?) AS requested ON reports.token=requested.value WHERE reports.owner<>? LIMIT 1",
+          list, owner,
+        ).toArray()[0];
+        if (foreign) return failure("Доступ до звіту обмежено.", 403);
+        // Keep empty rows until expiry so a late retry cannot re-publish a revoked token.
+        this.sql.exec(
+          "INSERT INTO reports (token, owner, body, created) SELECT value, ?, '', ? FROM json_each(?) WHERE true " +
+          "ON CONFLICT(token) DO UPDATE SET body='', created=excluded.created WHERE reports.body<>''",
+          owner, now, list,
+        );
+        return json({ ok: true, revoked: true });
       }
-      if (!["/admit", "/budget"].includes(path))
-        return failure("Невідомий шлях", 404);
-      const window = path === "/budget" ? DAY : 60 * MINUTE;
+      if (path === "/reserve") {
+        const { resource, op } = JSON.parse(body);
+        const grant = this.budget.reserve(resource, op, now);
+        if (!grant) return failure("Некоректне резервування.");
+        return json(grant, grant.ok ? 200 : 429);
+      }
+      if (path === "/settle") {
+        const { op, outcome } = JSON.parse(body);
+        return this.budget.settle(op, outcome) ? json({ ok: true }) : failure("Некоректне підтвердження.");
+      }
+      // The key and value format of "/budget" is shared with earlier releases: do not change it.
+      const daily = path === "/budget";
+      if (!daily && path !== "/admit") return failure("Невідомий шлях", 404);
+      const window = daily ? DAY : 60 * MINUTE;
+      const resetAt = (Math.floor(now / window) + 1) * window;
       const key = path + Math.floor(now / window) + body;
       const count = Number(this.transient(key) || 0);
-      if (count >= (path === "/budget" ? 120 : 25))
-        return failure("Ліміт запитів", 429);
-      this.setTransient(
-        key,
-        String(count + 1),
-        (Math.floor(now / window) + 1) * window,
-      );
-      return json({ ok: true });
+      if (count >= (daily ? SEARCHES_PER_DAY : 25))
+        return json({ error: "Ліміт запитів", resetAt }, 429);
+      this.setTransient(key, String(count + 1), resetAt);
+      return json({ ok: true, resetAt });
     }
     if (request.method === "GET") return this.snapshot();
     const data = await request.json();
-    if (data?.action === "draft") return this.draft(data.id);
-    if (data?.action === "report") return this.report(data.id);
-    if (data?.action === "report-delete") return this.unreport(data.id);
-    const result = this.change(data);
-    if (this.pendingReportDeletes) {
-      await Promise.all(this.pendingReportDeletes);
-      this.pendingReportDeletes = null;
+    if (data?.action === "draft") {
+      if (this.draftBusy.has(data.id))
+        return failure("Пропозиція вже готується. Повторіть пізніше.", 409);
+      this.draftBusy.add(data.id);
+      try {
+        return await this.draft(data.id, data.revision);
+      } finally {
+        this.draftBusy.delete(data.id);
+      }
     }
+    if (data?.action === "report" || data?.action === "report-delete") {
+      const lead = this.leadRow(data.id);
+      if (!lead) return failure("Компанію не знайдено.", 404);
+      const expected = data.previousToken;
+      if (expected !== undefined && expected !== null && !reportToken(expected))
+        return failure("Некоректне посилання звіту.");
+      return this.withReportMutation(lead.campaignId, () => {
+        const publishing = data.action === "report";
+        const active = lead.report?.token ?? null;
+        if (expected !== undefined && expected !== active) {
+          if (publishing && expected !== lead.reportPrevious) return this.snapshot();
+          if (!publishing)
+            return reportTokens(lead).length ?
+              failure("Посилання вже змінилося. Оновіть картку перед відкликанням.", 409) :
+              this.snapshot();
+        }
+        return publishing ? this.report(lead) : this.unreport(lead);
+      });
+    }
+    if (data?.action === "delete") {
+      if (typeof data.id !== "string") return failure("Некоректний пошук.");
+      return this.withReportMutation(data.id, () => this.deleteCampaign(data.id));
+    }
+    const result = this.change(data);
     if (result) return result;
     await this.schedule();
     return this.snapshot();
@@ -470,21 +553,31 @@ export class Workspace {
     }
     return id;
   }
-  /** Freeze what the check found into a shareable report; replaces the lead's previous report. */
-  async report(id) {
-    const lead = this.leadRow(id);
-    if (!lead) return failure("Компанію не знайдено.", 404);
-    if (!this.services.reportStore) return failure("Звіти тимчасово недоступні.", 503);
-    const day = Math.floor(Date.now() / DAY),
-      key = "reports:" + day,
-      used = Number(this.transient(key) || 0);
-    if (used >= LIMITS.reportsPerDay)
-      return failure("На сьогодні вже створено " + LIMITS.reportsPerDay + " звітів. Завтра знову.", 429);
-    this.setTransient(key, String(used + 1), (day + 1) * DAY);
+  async withReportMutation(campaignId, operation) {
+    if (this.reportBusy.has(campaignId))
+      return failure("Операція зі звітами цього пошуку вже триває. Повторіть пізніше.", 409);
+    this.reportBusy.add(campaignId);
+    try {
+      return await operation();
+    } finally {
+      this.reportBusy.delete(campaignId);
+    }
+  }
+  async reportStore(path, payload) {
+    try {
+      return await this.services.reportStore?.(path, { ...payload, owner: this.owner() }) === true;
+    } catch {
+      return false;
+    }
+  }
+  saveLead(lead) {
+    this.sql.exec("UPDATE leads SET body=? WHERE id=?", JSON.stringify(lead), lead.id);
+  }
+  reportBody(lead) {
     const campaign = this.get(lead.campaignId);
     const probe = (lead.evidence || []).find((e) => /Lighthouse/.test(e.label))?.label || "";
-    const shot = this.sql.exec("SELECT data FROM shots WHERE id=?", id).toArray()[0]?.data;
-    const body = {
+    const shot = this.sql.exec("SELECT data FROM shots WHERE id=?", lead.id).toArray()[0]?.data;
+    return {
       v: 1,
       name: lead.name,
       city: campaign?.city || "",
@@ -498,24 +591,75 @@ export class Workspace {
       shot: shot && shot.length < 450_000 ? shot : null,
       sender: this.sender(),
     };
-    const token = randomKey().slice(0, 32);
-    const owner = this.owner();
-    if (lead.report?.token) await this.services.reportStore("/report-del", { token: lead.report.token, owner }).catch(() => {});
-    const saved = await this.services.reportStore("/report-put", { token, owner, body: JSON.stringify(body) });
-    if (!saved) return failure("Не вдалося зберегти звіт. Спробуйте ще раз.", 502);
-    const current = this.leadRow(id);
-    if (!current) return failure("Компанію не знайдено.", 404);
-    current.report = { token, at: iso() };
-    this.sql.exec("UPDATE leads SET body=? WHERE id=?", JSON.stringify(current), id);
+  }
+  async report(lead) {
+    if (!this.services.reportStore) return failure("Звіти тимчасово недоступні.", 503);
+    if (lead.reportRevoking)
+      return failure("Спершу завершіть відкликання звіту.", 409);
+
+    if (!lead.reportPrevious) {
+      let job = lead.reportJob;
+      if (!job) {
+        const day = Math.floor(Date.now() / DAY);
+        const key = "reports:" + day;
+        const used = Number(this.transient(key) || 0);
+        if (used >= LIMITS.reportsPerDay)
+          return failure("На сьогодні вже створено " + LIMITS.reportsPerDay + " звітів. Завтра знову.", 429);
+        const body = JSON.stringify(this.reportBody(lead));
+        if (body.length > REPORT_MAX_LENGTH)
+          return failure("Звіт перевищує дозволений розмір.", 413);
+        job = { token: randomKey().slice(0, 32), at: iso(), body };
+        this.setTransient(key, String(used + 1), (day + 1) * DAY);
+        lead.reportJob = job;
+        this.saveLead(lead);
+      }
+      // A retry reuses the same token and frozen payload even after a Worker restart.
+      if (!(await this.reportStore("/report-put", job)))
+        return failure("Не вдалося підтвердити новий звіт. Попереднє посилання збережено. Повторіть дію.", 502);
+      lead = this.leadRow(lead.id);
+      if (lead.report?.token) lead.reportPrevious = lead.report.token;
+      lead.report = { token: job.token, at: job.at };
+      delete lead.reportJob;
+      this.saveLead(lead);
+    }
+
+    if (lead.reportPrevious) {
+      if (!(await this.reportStore("/report-del", { tokens: [lead.reportPrevious] })))
+        return failure("Новий звіт збережено. Попереднє посилання ще відкликається. Повторіть оновлення.", 502);
+      lead = this.leadRow(lead.id);
+      delete lead.reportPrevious;
+      this.saveLead(lead);
+    }
     return this.snapshot();
   }
-  async unreport(id) {
-    const lead = this.leadRow(id);
-    if (!lead) return failure("Компанію не знайдено.", 404);
-    if (lead.report?.token && this.services.reportStore)
-      await this.services.reportStore("/report-del", { token: lead.report.token, owner: this.owner() }).catch(() => {});
+  async unreport(lead) {
+    const tokens = reportTokens(lead);
+    if (!tokens.length) return this.snapshot();
+    lead.reportRevoking = true;
+    this.saveLead(lead);
+    if (!(await this.reportStore("/report-del", { tokens })))
+      return failure("Сховище не підтвердило відкликання звіту. Повторіть дію.", 502);
+    lead = this.leadRow(lead.id);
     delete lead.report;
-    this.sql.exec("UPDATE leads SET body=? WHERE id=?", JSON.stringify(lead), id);
+    delete lead.reportJob;
+    delete lead.reportPrevious;
+    delete lead.reportRevoking;
+    this.saveLead(lead);
+    return this.snapshot();
+  }
+  async deleteCampaign(id) {
+    if (!this.get(id)) return this.snapshot();
+    const tokens = this.sql.exec("SELECT body FROM leads WHERE campaign=?", id).toArray()
+      .flatMap((row) => reportTokens(JSON.parse(row.body)));
+    if (tokens.length && !(await this.reportStore("/report-del", { tokens })))
+      return failure("Не вдалося підтвердити відкликання звітів. Пошук збережено. Повторіть видалення.", 502);
+    this.store.transactionSync(() => {
+      this.sql.exec("DELETE FROM transient WHERE key=?", "candidates:" + id);
+      this.sql.exec("DELETE FROM leads WHERE campaign=?", id);
+      this.sql.exec("DELETE FROM shots WHERE campaign=?", id);
+      this.sql.exec("DELETE FROM campaigns WHERE id=?", id);
+    });
+    await this.schedule();
     return this.snapshot();
   }
   leadRow(id) {
@@ -523,21 +667,83 @@ export class Workspace {
     const row = this.sql.exec("SELECT body FROM leads WHERE id=?", id).toArray()[0];
     return row ? JSON.parse(row.body) : null;
   }
-  async draft(id) {
+  /**
+   * One call to a limited service: reserve a unit, work, settle, write the ledger.
+   * `op` must be new whenever the provider may be called again, even after a crash.
+   * `accept` says whether the answer is usable: a useless one is booked as failed, with the tokens it cost.
+   * `wanted` is asked after the reservation: a search paused meanwhile gives the unit back unused.
+   */
+  async metered({ resource, op, campaign, wanted, accept }, call) {
+    let answer;
+    try {
+      answer = await this.services.reserve(resource, op);
+    } catch (error) {
+      // No permission, no call: nothing was spent.
+      throw new SourceError(classify(error).message, { kind: "temporary", source: "admission", unspent: true });
+    }
+    const grant = answer && typeof answer === "object" ? answer : { ok: answer === true };
+    if (!grant.ok) {
+      this.ledger.denied(campaign, resource);
+      const resetAt = grant.resetAt || (Math.floor(Date.now() / DAY) + 1) * DAY;
+      throw new SourceError("Денний ліміт: " + resource, {
+        kind: "quota", source: "budget", unspent: true, retryAfterMs: Math.max(0, resetAt - Date.now()),
+      });
+    }
+    // A lost confirmation only leaves the unit counted; it must not lose the result.
+    const settle = async (outcome) => {
+      try {
+        await this.services.settle?.(op, outcome);
+      } catch (error) {
+        console.error("[usage] settle failed:", resource, classify(error).message);
+      }
+    };
+    if (wanted && !wanted()) {
+      await settle("released");
+      throw new SourceError("Скасовано", { kind: "permanent", source: "cancelled", unspent: true });
+    }
+    const started = Date.now();
+    const finished = this.ledger.begin(campaign, resource);
+    try {
+      const result = await call();
+      finished(!accept || accept(result) ? "ok" : "failed", { ms: Date.now() - started, tokens: result?.usage });
+      await settle("used");
+      return result;
+    } catch (error) {
+      const problem = classify(error, resource);
+      finished(problem.unspent ? "refused" : "failed", { ms: Date.now() - started });
+      console.warn("[usage]", resource, problem.kind, problem.source || "", problem.status || "");
+      await settle(problem.unspent ? "released" : "used");
+      throw problem;
+    }
+  }
+  async draft(id, seen) {
     const lead = this.leadRow(id);
     if (!lead) return failure("Компанію не знайдено.", 404);
+    // The page names the letter it shows: a stale tab must not replace a text it has never seen.
+    if (lead.draft && (lead.draft.revision ?? lead.draft.at) !== seen)
+      return failure("Лист уже змінено в іншій вкладці, тому його не перезаписано. Оновіть сторінку й перегляньте його.", 409);
     const day = Math.floor(Date.now() / DAY),
       key = "drafts:" + day,
-      used = Number(this.transient(key) || 0);
-    if (used >= LIMITS.draftsPerDay)
+      used = () => Number(this.transient(key) || 0);
+    if (used() >= LIMITS.draftsPerDay)
       return failure("На сьогодні вже написано " + LIMITS.draftsPerDay + " листів. Завтра знову.", 429);
-    this.setTransient(key, String(used + 1), (day + 1) * DAY);
     const facts = offerFacts(lead, this.get(lead.campaignId));
     let written = null;
-    try {
-      written = this.services.writeOffer ? await this.services.writeOffer(facts) : null;
-    } catch {
-      written = null;
+    if (this.services.writeOffer) {
+      // Taken before the wait, so parallel requests for different leads cannot pass the limit together.
+      this.setTransient(key, String(used() + 1), (day + 1) * DAY);
+      try {
+        written = await this.metered(
+          {
+            resource: "ai", op: "ai:" + crypto.randomUUID(), campaign: lead.campaignId,
+            accept: (answer) => typeof answer?.text === "string" && Boolean(answer.text.trim()),
+          },
+          () => this.services.writeOffer(facts),
+        );
+      } catch (error) {
+        // Claude never started: the template does not use up the day's letters.
+        if (classify(error).unspent) this.setTransient(key, String(Math.max(0, used() - 1)), (day + 1) * DAY);
+      }
     }
     const text = typeof written?.text === "string" ? written.text.trim().slice(0, 3000) : "";
     // Sign with the sender's own contacts when they are filled in.
@@ -550,13 +756,15 @@ export class Workspace {
     // The lead may have been re-checked while Claude was writing: attach the draft to the current row.
     const current = this.leadRow(id);
     if (!current) return failure("Компанію не знайдено.", 404);
-    current.draft = draft;
-    this.sql.exec("UPDATE leads SET body=? WHERE id=?", JSON.stringify(current), id);
+    if ((current.draft?.revision ?? current.draft?.at) !== (lead.draft?.revision ?? lead.draft?.at))
+      return failure("Чернетку вже змінено. Збережені правки залишилися в картці.", 409);
+    current.draft = { ...draft, revision: crypto.randomUUID() };
+    this.saveLead(current);
     return this.snapshot();
   }
   snapshot() {
     const campaigns = this.allCampaigns().map(
-      ({ queue, geo, attempt, version, lastStarted, ...c }) => c,
+      ({ queue, geo, attempt, version, lastStarted, limited, later, starts, ...c }) => c,
     );
     const leads = this.sql
       .exec("SELECT body FROM leads")
@@ -569,7 +777,24 @@ export class Workspace {
         legacyScore(b) - legacyScore(a) ||
         b.checkedAt.localeCompare(a.checkedAt),
     );
-    return json({ campaigns, leads, limits: LIMITS, sender: this.sender() });
+    return json({
+      campaigns,
+      leads: leads.map(({ reportJob, reportPrevious, reportRevoking, triedAt, ...lead }) => ({
+        ...lead,
+        ...(reportRevoking ? { reportPending: "revoke" } :
+          reportPrevious ? { reportPending: "replace" } :
+          reportJob ? { reportPending: "publish" } : {}),
+      })),
+      limits: LIMITS,
+      usage: {
+        ...this.ledger.report(this.services.rates),
+        today: {
+          drafts: Number(this.transient("drafts:" + Math.floor(Date.now() / DAY)) || 0),
+          reports: Number(this.transient("reports:" + Math.floor(Date.now() / DAY)) || 0),
+        },
+      },
+      sender: this.sender(),
+    });
   }
   queue(c) {
     c.version = crypto.randomUUID();
@@ -578,6 +803,9 @@ export class Workspace {
     c.attempt = 0;
     c.total = 0;
     c.checked = 0;
+    c.limited = 0;
+    c.later = 0;
+    c.starts = 0;
     c.message = "Очікує фонового пошуку.";
     c.lastStarted = Date.now();
     this.save(c, Date.now() + 500);
@@ -622,6 +850,12 @@ export class Workspace {
     }
     if (data.action === "settings") {
       const raw = data.sender && typeof data.sender === "object" ? data.sender : {};
+      const stored = this.sender() || {};
+      // The page sends every field (the previous release replaces them all) and names the ones the user changed.
+      if (Array.isArray(data.changed)) for (const field of Object.keys(raw)) if (!data.changed.includes(field)) delete raw[field];
+      for (const field of ["name", "phone", "email", "telegram", "site"]) {
+        if (!Object.hasOwn(raw, field)) raw[field] = stored[field] || "";
+      }
       const sender = {
         name: clean(raw.name, 80),
         phone: clean(raw.phone, 40),
@@ -630,6 +864,25 @@ export class Workspace {
         site: /^https?:\/\/[^\s<>"]+$/.test(clean(raw.site, 200)) ? clean(raw.site, 200) : "",
       };
       this.sql.exec("INSERT OR REPLACE INTO settings VALUES('sender',?)", JSON.stringify(sender));
+      return;
+    }
+    if (data.action === "note" || data.action === "draft-save") {
+      const lead = this.leadRow(data.id);
+      if (!lead) return failure("Компанію не знайдено.", 404);
+      if (data.action === "note") {
+        if (typeof data.notes !== "string" || data.notes.length > 1600)
+          return failure("Некоректна нотатка.");
+        if ((lead.notes || "") !== data.previous)
+          return failure("Нотатку вже змінено. Оновіть картку перед збереженням.", 409);
+        lead.notes = clean(data.notes, 1600);
+      } else {
+        if (typeof data.text !== "string" || !data.text.trim() || data.text.length > 3000)
+          return failure("Введіть текст пропозиції до 3000 символів.");
+        if (!lead.draft || (lead.draft.revision ?? lead.draft.at) !== data.revision)
+          return failure("Чернетку вже змінено. Оновіть картку перед збереженням.", 409);
+        lead.draft = { ...lead.draft, text: data.text, revision: crypto.randomUUID(), at: iso() };
+      }
+      this.saveLead(lead);
       return;
     }
     if (data.action === "status") {
@@ -656,19 +909,7 @@ export class Workspace {
     }
     const c = this.get(data.id);
     if (!c) return failure("Пошук не знайдено.", 404);
-    if (data.action === "delete") {
-      // Client links of this search stop working with it.
-      const tokens = this.sql.exec("SELECT body FROM leads WHERE campaign=?", c.id).toArray()
-        .map((r) => JSON.parse(r.body).report?.token).filter(Boolean);
-      if (tokens.length && this.services.reportStore) {
-        const owner = this.owner();
-        this.pendingReportDeletes = tokens.map((token) => this.services.reportStore("/report-del", { token, owner }).catch(() => {}));
-      }
-      this.sql.exec("DELETE FROM transient WHERE key=?", "candidates:" + c.id);
-      this.sql.exec("DELETE FROM leads WHERE campaign=?", c.id);
-      this.sql.exec("DELETE FROM shots WHERE campaign=?", c.id);
-      this.sql.exec("DELETE FROM campaigns WHERE id=?", c.id);
-    } else if (data.action === "cadence") {
+    if (data.action === "cadence") {
       if (!["manual", "daily", "weekly"].includes(data.cadence))
         return failure("Некоректний розклад.");
       c.cadence = data.cadence;
@@ -699,11 +940,11 @@ export class Workspace {
     if (due != null) await this.store.setAlarm(Math.max(Date.now() + 150, due));
     else await this.store.deleteAlarm();
   }
-  finish(c, phase, message) {
+  finish(c, phase, message, repeat = true) {
     c.phase = phase;
     c.message = message;
     c.queue = [];
-    const period = { daily: DAY, weekly: 7 * DAY }[c.cadence];
+    const period = repeat && { daily: DAY, weekly: 7 * DAY }[c.cadence];
     this.save(c, period ? Date.now() + period : null);
   }
   async alarm() {
@@ -727,44 +968,45 @@ export class Workspace {
     }
     await this.schedule();
   }
+  syncCadence(c) {
+    const latest = this.get(c.id);
+    if (!latest || latest.version !== c.version) return false;
+    // Cadence edits deliberately keep the job version so the current check can finish.
+    c.cadence = latest.cadence;
+    return true;
+  }
   async discover(c) {
     c.phase = "discovering";
     c.message = "Шукаємо заклади на карті.";
+    // Saved before the work, so a repeated alarm after a crash is counted as the new request it is.
+    c.starts = (c.starts || 0) + 1;
     this.save(c, Date.now() + 3 * MINUTE);
-    const current = () => this.get(c.id)?.version === c.version;
     try {
-      if (!(await this.services.reserve())) {
-        if (current()) {
-          c.phase = "retry";
-          c.message = "Денний ліміт перевірок. Пошук продовжиться завтра.";
-          this.save(
-            c,
-            (Math.floor(Date.now() / DAY) + 1) * DAY + Math.random() * MINUTE,
-          );
-        }
-        return;
-      }
-      const geo = c.geo || (await this.services.geocodeCity(c.city, c.country));
-      c.geo = geo;
       const cachedKey = "candidates:" + c.id;
       let discovery;
       try {
-        discovery = await this.services.discoverBusinessesAt(
-          geo.lat,
-          geo.lng,
-          c.query,
-          LIMITS.perRun * 5,
-          c.radius,
-          c.service === "booking",
+        discovery = await this.metered(
+          { resource: "search", op: "search:" + c.version + ":" + c.starts, campaign: c.id, wanted: () => this.syncCadence(c) },
+          async () => {
+            c.geo ||= await this.services.geocodeCity(c.city, c.country);
+            return this.services.discoverBusinessesAt(
+              c.geo.lat,
+              c.geo.lng,
+              c.query,
+              LIMITS.perRun * 5,
+              c.radius,
+              c.service === "booking",
+            );
+          },
         );
-        if (!current()) return;
+        if (!this.syncCadence(c)) return;
         this.setTransient(
           cachedKey,
           JSON.stringify({ ...discovery, savedAt: iso() }),
           Date.now() + 7 * DAY,
         );
       } catch (err) {
-        const cached = this.transient(cachedKey);
+        const cached = classify(err).source !== "budget" && this.transient(cachedKey);
         if (!cached) throw err;
         discovery = JSON.parse(cached);
         discovery.note =
@@ -776,14 +1018,14 @@ export class Workspace {
       c.source = discovery.source;
       c.sourceNote = discovery.note || "";
       c.sourceDate = discovery.asOf || null;
-      if (!current()) return;
+      if (!this.syncCadence(c)) return;
       const seen = new Map(
         this.sql
           .exec("SELECT body FROM leads WHERE campaign=?", c.id)
           .toArray()
           .map((row) => {
             const lead = JSON.parse(row.body);
-            return [lead.osmId, lead.checkedAt];
+            return [lead.osmId, lead.triedAt || lead.checkedAt];
           }),
       );
       const groups = groupBranches(shareBrandSites(businesses));
@@ -794,7 +1036,8 @@ export class Workspace {
           const row = this.sql.exec("SELECT body FROM leads WHERE id=?", id).toArray()[0];
           if (!row) continue;
           const old = JSON.parse(row.body);
-          if (old.status === "new" && !old.notes) {
+          if (old.status === "new" && !old.notes && !old.statusAt && !old.history?.length &&
+              !old.draft && !this.draftBusy.has(id) && !reportTokens(old).length) {
             this.sql.exec("DELETE FROM leads WHERE id=?", id);
             this.sql.exec("DELETE FROM shots WHERE id=?", id);
           }
@@ -814,19 +1057,34 @@ export class Workspace {
       c.phase = "checking";
       c.message = "Перевіряємо компанії й контактні дані.";
       this.save(c, Date.now() + 300);
-    } catch {
-      if (!current()) return;
+    } catch (error) {
+      if (!this.syncCadence(c)) return;
+      const problem = classify(error);
+      if (problem.source === "budget") {
+        // Our own limit, not a failure: keeps the attempts and waits for the new day.
+        c.phase = "retry";
+        c.message = "Денний ліміт перевірок. Пошук продовжиться завтра.";
+        this.save(c, Date.now() + problem.retryAfterMs + Math.random() * MINUTE);
+        return;
+      }
+      if (problem.kind === "input") {
+        // The same city will not appear by itself, so the schedule stops too.
+        this.finish(c, "error", "Місто «" + c.city + "» не знайдено. Перевірте назву й країну та створіть пошук заново.", false);
+        return;
+      }
       c.attempt++;
-      if (c.attempt >= 3)
+      if (problem.kind === "permanent" || c.attempt >= 3)
         this.finish(
           c,
           "error",
-          "Дані мапи або координати міста зараз недоступні. Перевірте назву міста й запустіть ще раз. Попередні картки збережено.",
+          "Дані мапи або координати міста зараз недоступні. Запустіть пошук пізніше. Попередні картки збережено.",
         );
       else {
         c.phase = "retry";
-        c.message = "Джерело тимчасово недоступне. Сервер повторить пошук.";
-        this.save(c, Date.now() + MINUTE * 5 * c.attempt);
+        c.message = problem.kind === "quota"
+          ? "Джерело просить зачекати. Сервер повторить пошук."
+          : "Джерело тимчасово недоступне. Сервер повторить пошук.";
+        this.save(c, Date.now() + retryDelay(c.attempt, problem.retryAfterMs));
       }
     }
   }
@@ -837,10 +1095,35 @@ export class Workspace {
       return;
     }
     const id = c.id + "/" + b.osmId;
+    // Saved before the work: a site that keeps crashing the check is skipped after 3 starts instead of blocking the queue.
+    b.starts = (b.starts || 0) + 1;
+    this.save(c, Date.now() + 5 * MINUTE);
+    let problem = null, measured = false;
+    const measure = async (resource, call) => {
+      measured = true;
+      try {
+        const result = await this.metered({
+          resource, op: [resource, c.version, b.osmId, b.retryAt ? 1 : 0, b.starts].join(":"), campaign: c.id,
+          wanted: () => this.syncCadence(c),
+        }, call);
+        problem = null;
+        return result;
+      } catch (error) {
+        problem = classify(error);
+        throw problem;
+      }
+    };
+    const started = Date.now();
+    const finished = this.ledger.begin(c.id, "site");
     let assessment;
     try {
-      assessment = await this.services.assessLead(b, c.service);
-    } catch {
+      if (b.starts > 3) throw new SourceError("Перевірка перервалася кілька разів", { kind: "permanent", source: "site" });
+      assessment = await this.services.assessLead(b, c.service, measure);
+      finished(assessment.incomplete === "busy" ? "failed" : "ok", { ms: Date.now() - started });
+    } catch (error) {
+      problem = classify(error, "site");
+      finished("failed", { ms: Date.now() - started });
+      console.warn("[check]", problem.kind, problem.message);
       assessment = {
         checkedAt: iso(),
         priority: "review",
@@ -851,15 +1134,26 @@ export class Workspace {
         contact: null,
       };
     }
-    if (this.get(c.id)?.version !== c.version) return;
+    if (!this.syncCadence(c)) return;
     const old = this.sql
       .exec("SELECT body FROM leads WHERE id=?", id)
       .toArray()[0];
     const previous = old ? JSON.parse(old.body) : {};
-    const { screenshot, ...result } = assessment;
+    const { screenshot, incomplete, retryAfterMs, ...result } = assessment;
+    if (incomplete === "busy") problem ||= new SourceError("Сайт тимчасово не відповідає", { kind: "temporary", source: "site", retryAfterMs });
+    // A check cut short must not replace a complete earlier one of the same site; it is only noted for the rotation.
+    const same = previous.website === b.website && previous.service === c.service;
+    // After a month the old measurement says little, so the partial but current one wins.
+    const recent = Date.parse(previous.checkedAt) > Date.now() - 30 * DAY;
+    // Only a check that reached the measuring step can be cut short: a dead or changed site is news, not a failure.
+    const scored = (lead) => (lead.evidence || []).some((e) => /\(телефон, Lighthouse\) · \d{1,3}\/100/.test(e.label));
+    const keep = same && recent && (measured || problem || incomplete) && !scored(result) &&
+      (scored(previous) || Boolean(previous.shot && (problem || incomplete) && !screenshot));
+    const keepShot = same && Boolean(previous.shot) && !screenshot && (keep || measured);
     if (screenshot) this.sql.exec("INSERT OR REPLACE INTO shots VALUES(?,?,?)", id, c.id, screenshot);
-    else this.sql.exec("DELETE FROM shots WHERE id=?", id);
+    else if (!keepShot) this.sql.exec("DELETE FROM shots WHERE id=?", id);
     const lead = {
+      ...(keep && previous),
       id,
       campaignId: c.id,
       service: c.service,
@@ -871,13 +1165,17 @@ export class Workspace {
       address: b.address,
       branches: b.branches || 1,
       branchAddresses: b.branchAddresses || [],
-      ...result,
-      shot: Boolean(screenshot),
+      ...(keep ? { triedAt: iso() } : result),
+      shot: keepShot || Boolean(screenshot),
       status: previous.status || "new",
       notes: previous.notes || "",
       ...(previous.draft && { draft: previous.draft }),
       ...(previous.report && { report: previous.report }),
-      ...(previous.statusAt && { statusAt: previous.statusAt, history: previous.history || [] }),
+      ...(previous.reportJob && { reportJob: previous.reportJob }),
+      ...(previous.reportPrevious && { reportPrevious: previous.reportPrevious }),
+      ...(previous.reportRevoking && { reportRevoking: true }),
+      ...(previous.statusAt && { statusAt: previous.statusAt }),
+      ...(previous.history && { history: previous.history }),
     };
     this.sql.exec(
       "INSERT OR REPLACE INTO leads VALUES(?,?,?)",
@@ -886,8 +1184,24 @@ export class Workspace {
       JSON.stringify(lead),
     );
     c.queue.shift();
-    c.checked++;
-    if (c.queue.length) this.save(c, Date.now() + 1000);
-    else this.finish(c, "done", "Перевірено компаній: " + c.checked + ".");
+    if (!b.retryAt) c.checked++;
+    if (problem?.source === "budget") c.limited = (c.limited || 0) + 1;
+    // The card is already shown; a check cut short by a passing failure gets one more try after the others.
+    const wait = problem?.retryAfterMs || 0;
+    if (problem && (problem.kind === "temporary" || problem.kind === "quota")) {
+      if (!b.retryAt && wait <= 15 * MINUTE) {
+        c.queue.push({ ...b, starts: 0, retryAt: Date.now() + Math.max(2 * MINUTE, wait) });
+        // First the companies not checked yet, then the retries in the order they are due.
+        c.queue.sort((x, y) => (x.retryAt || 0) - (y.retryAt || 0));
+      } else if (incomplete === "busy") c.later = (c.later || 0) + 1;
+    }
+    if (c.queue.length) {
+      const next = c.queue[0].retryAt || 0;
+      if (next) c.message = "Повторюємо перевірки, що не завершилися.";
+      this.save(c, Math.max(Date.now() + 1000, next));
+    } else this.finish(c, "done", "Перевірено компаній: " + c.checked + "." +
+      (c.limited ? " Денний ліміт перевірок у браузері вичерпано: без вимірювання швидкості — " + c.limited + "." : "") +
+      (c.later ? " Сайтів, що просили зачекати: " + c.later + ". " +
+        (c.cadence === "manual" ? "Запустіть пошук пізніше, щоб перевірити їх." : "Їх перевірить наступний запуск.") : ""));
   }
 }

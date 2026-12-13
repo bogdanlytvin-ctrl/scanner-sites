@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { rateLimit, clientIp } from "@/lib/rate-limit";
+import { classify, httpFailure, parseRetryAfter } from "@/lib/failures";
+import { reserveShared } from "@/lib/shared-budget";
 
 export const maxDuration = 30;
 
@@ -123,7 +125,10 @@ export async function POST(request: NextRequest) {
         { status: 429, headers: { "Retry-After": String(rl.retryAfter) } }
       );
     }
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Некоректний запит." }, { status: 400 });
+    }
     const { url, strategy = "mobile" } = body;
 
     // Validate URL
@@ -154,6 +159,9 @@ export async function POST(request: NextRequest) {
     const psiKey = process.env.GOOGLE_PAGESPEED_API_KEY;
     if (psiKey) apiUrl.searchParams.set("key", psiKey);
 
+    // The same daily budget as the background checks: they share one Google key.
+    const release = await reserveShared("pagespeed");
+
     // Fetch with 28s timeout (within 30s maxDuration)
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 28000);
@@ -170,6 +178,7 @@ export async function POST(request: NextRequest) {
       clearTimeout(timeoutId);
 
       if (!resp.ok) {
+        if (httpFailure("pagespeed", resp).unspent) await release();
         const errorBody = await resp.text();
         console.error("PageSpeed API error response:", resp.status, errorBody);
 
@@ -196,7 +205,9 @@ export async function POST(request: NextRequest) {
             diagnostics: [],
             error: errorMessage,
           },
-          { status: resp.status === 429 ? 429 : 502 }
+          resp.status === 429
+            ? { status: 429, headers: { "Retry-After": String(Math.max(60, Math.ceil((parseRetryAfter(resp.headers.get("retry-after")) || 0) / 1000))) } }
+            : { status: 502 }
         );
       }
 
@@ -319,6 +330,13 @@ export async function POST(request: NextRequest) {
       diagnostics,
     });
   } catch (error: unknown) {
+    const problem = classify(error);
+    if (problem === error) {
+      return NextResponse.json(
+        { error: problem.message, code: problem.kind },
+        { status: problem.kind === "quota" ? 429 : 503, headers: { "Retry-After": String(Math.max(60, Math.ceil((problem.retryAfterMs || 0) / 1000))) } }
+      );
+    }
     console.error("PageSpeed API error:", error);
     const message =
       error instanceof Error ? error.message : "Помилка перевірки PageSpeed";
