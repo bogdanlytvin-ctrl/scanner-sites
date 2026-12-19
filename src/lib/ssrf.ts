@@ -15,7 +15,7 @@
 // determined DNS-rebind (resolve public now, private at connect time) remains
 // out of scope — the edge can't route to a user's LAN regardless.
 
-const MAX_REDIRECTS = 5;
+const MAX_REDIRECTS = 10;
 const DOH_TIMEOUT_MS = 2500;
 
 // ── Pure-JS IP detection (replaces node:net) ──

@@ -22,7 +22,7 @@ type Confidence = keyof typeof confidenceNames;
 type Status = keyof typeof statuses;
 type Campaign = {
   id: string; city: string; country: string; query: string; radius: number; service: Service; cadence: Cadence;
-  paused: boolean; phase: Phase; updatedAt: string; nextAt: string | null; checked: number; total: number; found?: number; known?: number; capped?: boolean; skipped?: number; message: string; source?: string; sourceNote?: string; sourceDate?: string | null;
+  paused: boolean; phase: Phase; updatedAt: string; nextAt: string | null; checked: number; total: number; found?: number; known?: number; capped?: boolean; skipped?: number; nameless?: number; message: string; source?: string; sourceNote?: string; sourceDate?: string | null;
 };
 type Lead = {
   id: string; campaignId: string; name: string; website: string; phone: string; email: string; address: string;
@@ -30,13 +30,13 @@ type Lead = {
   summary: string; suggestion: string; evidence: { label: string; url: string }[];
   contact: { value: string; source: string; kind: "phone" | "email" | "social" } | null;
   branches?: number; branchAddresses?: string[]; gaps?: { label: string; strong: boolean }[]; shot?: boolean;
-  draft?: { subject: string; text: string; source: "claude" | "template"; at: string; revision?: string };
+  draft?: { subject: string; text: string; source: "claude" | "template"; at: string; translation?: string; revision?: string };
   score?: number; expiry?: { what: "domain" | "ssl"; date: string };
   report?: { token: string; at: string };
   reportPending?: "publish" | "replace" | "revoke";
   kind?: string; statusAt?: string; history?: { status: string; at: string }[];
 };
-type Sender = { name: string; phone: string; email: string; telegram: string; site: string };
+type Sender = { name: string; phone: string; email: string; telegram: string; site: string; priceWebsite?: string; priceBooking?: string };
 type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; perSearch?: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage };
 type UsageRow = { resource: string; calls: number; failed: number; refused: number; denied: number; ms: number; input: number; output: number; cost?: number };
 type Usage = {
@@ -115,7 +115,7 @@ function CampaignItem({ item, perRun, perSearch, busy, selected, select, act, se
       <div>{services[item.service]}</div>
       {item.message && <p>{item.message}</p>}
       {item.total > 0 && <p>Перевірено {item.checked} із {item.total}</p>}
-      {!!item.found && !running && <p>В окрузі знайдено {item.capped ? "щонайменше " : ""}{plural(item.found, "компанію", "компанії", "компаній")}, із них у кабінеті {item.known ?? 0}{item.skipped ? ` · держустанов пропущено: ${item.skipped}` : ""}</p>}
+      {!!item.found && !running && <p>В окрузі знайдено {item.capped ? "щонайменше " : ""}{plural(item.found, "компанію", "компанії", "компаній")}, із них у кабінеті {item.known ?? 0}{item.skipped ? ` · держустанов пропущено: ${item.skipped}` : ""}{item.nameless ? ` · записів без назви й контакту: ${item.nameless}` : ""}</p>}
       {item.nextAt && !item.paused && <p>{nextLabel} · {dateLabel(item.nextAt)}</p>}
       {item.source && <details className="lf-source"><summary>Джерело списку <ChevronDown size={13}/></summary>
         <p><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">{item.source}</a></p>
@@ -171,7 +171,7 @@ function AnalyticsPanel({ data }: { data: Snapshot }) {
 }
 
 const resourceNames: Record<string, string> = {
-  search: "Пошук на карті", site: "Перевірка сайту", probe: "Перевірка в браузері", pagespeed: "Google PageSpeed", ai: "Листи від Claude",
+  search: "Пошук на карті", site: "Перевірка сайту", probe: "Перевірка в браузері", pagespeed: "Google PageSpeed", ai: "Листи від Claude", reach: "Друга перевірка «мертвих» сайтів", websearch: "Пошук сайту в Google",
 };
 
 /** Real work done by this workspace. Money appears only when the owner has set the prices. */
@@ -259,13 +259,15 @@ function DraftBox({ lead, sender, busy, drafting, write, save }: { lead: Lead; s
   const [edit, setEdit] = useState<{ text: string; revision: string } | null>(null);
   const [copied, setCopied] = useState(false);
   if (drafting) return <div className="lf-draft"><p className="lf-draft-wait"><LoaderCircle className="animate-spin" size={15}/> Claude пише лист… це 5–30 секунд.</p></div>;
+  if (!lead.draft && !(sender?.name && (sender.phone || sender.telegram || sender.email)))
+    return <div className="lf-draft"><p className="lf-draft-hint">Щоб написати пропозицію, заповніть «Мої контакти для звітів»: ім&apos;я і телефон, Telegram або пошту. Ними буде підписано лист.</p></div>;
   if (!lead.draft) return <div className="lf-draft"><button className="lf-btn lf-small" disabled={busy} onClick={write}><PenLine /> Написати пропозицію</button></div>;
   const email = known(lead.email);
   const revision = lead.draft.revision ?? lead.draft.at;
   const text = edit?.text ?? lead.draft.text;
   const changeText = (value: string) => setEdit({ text: value, revision: edit?.revision ?? revision });
   const unsigned = text.includes(SIGNATURE);
-  const signature = sender ? [sender.name, sender.phone || sender.telegram || sender.email].filter(Boolean).join(", ") : "";
+  const signature = sender?.name && (sender.phone || sender.telegram || sender.email) ? sender.name + ", " + (sender.phone || sender.telegram || sender.email) : "";
   // A report link stops working once the report is replaced or removed, while the letter may still carry it.
   const oldLink = text.match(/https?:\/\/\S+\/r\/([a-f0-9]{32})/);
   const deadLink = oldLink && oldLink[1] !== lead.report?.token ? oldLink[0] : "";
@@ -276,6 +278,7 @@ function DraftBox({ lead, sender, busy, drafting, write, save }: { lead: Lead; s
     <summary>Лист-пропозиція{lead.draft.source === "template" ? " (шаблон)" : ""} <ChevronDown size={15}/></summary>
     {lead.draft.subject && <p className="lf-draft-subject"><strong>Тема:</strong> {lead.draft.subject}</p>}
     <label><span className="sr-only">Текст пропозиції для {lead.name}</span><textarea value={text} disabled={busy} maxLength={3000} rows={9} onChange={e => changeText(e.target.value)} /></label>
+    {lead.draft.translation && <details><summary>Переклад українською (для вас) <ChevronDown size={15}/></summary><p style={{ whiteSpace: "pre-wrap" }}>{lead.draft.translation}</p></details>}
     <p className="lf-draft-hint">{unsigned && !signature ? "Заповніть «Мої контакти для звітів» — підпис підставлятиметься сам. " : ""}{unsigned ? "Перечитайте, підставте своє ім'я й телефон і надішліть самі." : "Перечитайте й надішліть самі."}{lead.draft.source === "template" ? " Claude зараз недоступний, тому це шаблон." : ""}</p>
     {deadLink && <p className="lf-draft-hint" role="alert"><strong>Посилання на звіт у листі вже не працює.</strong> {lead.report ? "Оновіть його кнопкою нижче." : "Приберіть його з тексту або створіть звіт знову."}</p>}
     <div className="lf-tools">
@@ -283,7 +286,7 @@ function DraftBox({ lead, sender, busy, drafting, write, save }: { lead: Lead; s
       <button className="lf-btn lf-small" onClick={() => void copy()}>{copied ? <Check /> : <Copy />}{copied ? "Скопійовано" : "Копіювати"}</button>
       {email && <a className="lf-btn lf-small" href={"mailto:" + encodeURIComponent(email) + "?subject=" + encodeURIComponent(lead.draft.subject || "") + "&body=" + encodeURIComponent(text)}><Mail /> Відкрити в пошті</a>}
       {unsigned && signature && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.replace(SIGNATURE, signature))}><UserRound /> Підставити мій підпис</button>}
-      {lead.report && !deadLink && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.trimEnd() + "\n\nКоротко, що саме я помітив: " + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
+      {lead.report && !deadLink && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.trimEnd() + "\n\n" + (lead.draft?.translation ? "" : "Коротко, що саме я помітив: ") + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
       {edit && <button className="lf-btn lf-small" disabled={busy || !text.trim() || text.length > 3000} onClick={async () => { if (await save(edit.text, edit.revision)) setEdit(null); }}>Зберегти чернетку</button>}
       {edit && <button className="lf-btn lf-small" disabled={busy} onClick={() => setEdit(null)}>Скасувати правки</button>}
       <button className="lf-btn lf-small" disabled={busy || !!edit} onClick={write}><RefreshCw /> Написати інакше</button>
@@ -310,6 +313,9 @@ function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote
   // Overture has no page for a company, only a point: Google Maps shows the company itself.
   const isPin = (url?: string) => Boolean(url?.startsWith("https://www.openstreetmap.org/?mlat="));
   const mobile = mobileUa(lead.contact?.kind === "phone" ? lead.contact.value : "") || mobileUa(lead.phone);
+  // Outside Ukraine WhatsApp is the usual messenger; it needs the full international number.
+  const foreignPhone = (lead.contact?.kind === "phone" ? lead.contact.value : lead.phone || "").split(/[;,/]/)[0].replace(/[^\d+]/g, "");
+  const abroad = campaign && campaign.country !== "ua" && /^\+(?!380)\d{8,15}$/.test(foreignPhone) ? foreignPhone : "";
   return <article className="lf-lead">
     <div className="lf-lead-head"><span className={'lf-priority ' + lead.priority}>{priorities[lead.priority]}</span>
       {typeof lead.score === "number" && <span className={"lf-score " + (lead.score >= 75 ? "hot" : lead.score >= 50 ? "warm" : "cold")} title="Наскільки перспективний лід: причина звернутися, впевненість перевірки й наявність контакту">{lead.score}<small>/100</small></span>}
@@ -328,6 +334,10 @@ function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote
     {!lead.contact && <div className="lf-lookup" aria-label="Знайти контакт компанії">
       <a className="lf-btn lf-small" href={lookup.google} target="_blank" rel="noreferrer"><Search /> Знайти телефон у Google</a>
       <a className="lf-btn lf-small" href={lookup.maps} target="_blank" rel="noreferrer"><MapPin /> Google Карти</a>
+    </div>}
+    {!mobile && abroad && <div className="lf-lookup" aria-label={"Написати компанії на " + abroad}>
+      <a className="lf-btn lf-small" href={"https://wa.me/" + abroad.slice(1)} target="_blank" rel="noreferrer" title="Спрацює, якщо на цьому номері є WhatsApp"><MessageCircle /> WhatsApp</a>
+      <a className="lf-btn lf-small" href={"tel:" + abroad}><Phone /> {abroad}</a>
     </div>}
     {mobile && <div className="lf-lookup" aria-label={"Написати компанії на " + mobile}>
       <a className="lf-btn lf-small" href={"viber://chat?number=" + encodeURIComponent(mobile)} title="Відкриється Viber на цьому пристрої"><MessageCircle /> Viber</a>
@@ -359,7 +369,7 @@ function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote
 
 /** The contacts shown at the end of every client report and used to sign letters. */
 function SenderPanel({ sender, busy, save }: { sender?: Sender | null; busy: boolean; save: (s: Sender, changed: string[]) => Promise<boolean> }) {
-  const empty: Sender = { name: "", phone: "", email: "", telegram: "", site: "" };
+  const empty: Sender = { name: "", phone: "", email: "", telegram: "", site: "", priceWebsite: "", priceBooking: "" };
   const [changes, setChanges] = useState<Partial<Sender>>({});
   const form = { ...empty, ...sender, ...changes };
   const field = (key: keyof Sender, label: string, placeholder: string) =>
@@ -367,6 +377,8 @@ function SenderPanel({ sender, busy, save }: { sender?: Sender | null; busy: boo
   return <details className="lf-access"><summary><UserRound size={15} /> Мої контакти для звітів <ChevronDown size={15} /></summary>
     <p>Їх побачить клієнт унизу звіту, ними ж підписуються листи.</p>
     {field("name", "Ім'я", "Богдан")}{field("phone", "Телефон", "+380…")}{field("telegram", "Telegram", "@username")}{field("email", "Пошта", "name@example.com")}{field("site", "Сайт-портфоліо", "https://…")}
+    <p>Ціни підуть лише в листи. Порожнє поле — ціни в листі не буде.</p>
+    {field("priceWebsite", "Ціна сайту", "від 8 000 грн")}{field("priceBooking", "Ціна онлайн-запису", "від 3 000 грн")}
     <button className="lf-btn lf-small" disabled={busy || !Object.keys(changes).length} onClick={async () => { if (await save(form, Object.keys(changes))) setChanges({}); }}>Зберегти контакти</button>
   </details>;
 }
@@ -399,6 +411,7 @@ export default function Home() {
   const [priority, setPriority] = useState<Priority | "all">("all");
   const [status, setStatus] = useState<Status | "all">("all");
   const [drafting, setDrafting] = useState("");
+  const [showPublic, setShowPublic] = useState(false);
   const [showAnalytics, setShowAnalytics] = useState(false);
   const currentRequest = useRef(0);
   const locked = useRef(false);
@@ -449,7 +462,10 @@ export default function Home() {
   }
   const campaigns = data?.campaigns ?? [];
   const leads = data?.leads ?? [];
-  const scoped = leads.filter(l => !selected || l.campaignId === selected);
+  // Public bodies are not clients: hidden unless asked for or already in work.
+  const inSearch = leads.filter(l => !selected || l.campaignId === selected);
+  const hiddenPublic = inSearch.filter(l => l.kind === "public" && l.status === "new").length;
+  const scoped = inSearch.filter(l => showPublic || l.kind !== "public" || l.status !== "new");
   const byStatus = scoped.filter(l => status === "all" || l.status === status);
   const ranks: Record<Priority, number> = { high: 0, review: 1, low: 2 };
   const visible = byStatus.filter(l => priority === "all" || priority === l.priority).sort((a, b) => ranks[a.priority] - ranks[b.priority] || legacyScore(b) - legacyScore(a) || b.checkedAt.localeCompare(a.checkedAt));
@@ -482,14 +498,14 @@ export default function Home() {
         </section>{data && <SenderPanel key={workspaceVersion} sender={data.sender} busy={mutating} save={(sender, changed) => mutate({ action: "settings", sender, changed })}/>}{data && <AccessPanel busy={mutating} transfer={transfer} restore={code => mutate({ action: "restore", code })}/>}</aside>
         <section className="lf-panel lf-results" aria-labelledby="lf-results-title">
           <div className="lf-panel-head"><div><h2 id="lf-results-title">Компанії <span className="lf-count">{scoped.length}</span></h2>{chosen && <p>{chosen.query} · {chosen.city}</p>}</div><a className="lf-btn lf-small" href={"/api/workspace?export=csv" + (selected ? "&campaign=" + encodeURIComponent(selected) : "")} download title="Завантажити таблицю для Excel або Google Таблиць"><Download size={15}/> Таблиця</a><label className="lf-status-filter"><ListFilter size={16}/><span className="sr-only">Фільтр за статусом</span><select value={status} onChange={e => setStatus(e.target.value as Status | "all")}><option value="all">Усі статуси</option>{Object.entries(statuses).map(([id, name]) => <option value={id} key={id}>{name}</option>)}</select></label></div>
-          <div className="lf-tabs" aria-label="Пріоритет компаній">{(["all", "high", "review", "low"] as const).map(id => <button key={id} aria-pressed={priority === id} onClick={() => setPriority(id)}>{id === "all" ? "Усі" : id === "high" ? "Високий" : id === "review" ? "Уточнити" : "Низький"} <span>{id === "all" ? byStatus.length : byStatus.filter(l => l.priority === id).length}</span></button>)}</div>
+          <div className="lf-tabs" aria-label="Пріоритет компаній">{(["all", "high", "review", "low"] as const).map(id => <button key={id} aria-pressed={priority === id} onClick={() => setPriority(id)}>{id === "all" ? "Усі" : id === "high" ? "Високий" : id === "review" ? "Уточнити" : "Низький"} <span>{id === "all" ? byStatus.length : byStatus.filter(l => l.priority === id).length}</span></button>)}{hiddenPublic > 0 && <button aria-pressed={showPublic} onClick={() => setShowPublic(v => !v)}>{showPublic ? "Сховати" : "Показати"} держустанови <span>{hiddenPublic}</span></button>}</div>
           {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} sender={data?.sender} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
             <div className="lf-empty" aria-live="polite"><span className="lf-empty-icon">{loading || checkingSelection ? <LoaderCircle className="animate-spin"/> : <Search/>}</span>
               <h3>{loading ? "Відкриваємо кабінет" : !data ? "Не вдалося відкрити кабінет" : scoped.length ? "За цими фільтрами компаній немає" : checkingSelection ? "Пошук триває" : campaigns.length ? "Для цього пошуку ще немає компаній" : "Тут з’являться знайдені компанії"}</h3>
               <p>{loading ? "Завантажуємо збережені пошуки та результати." : !data ? "Спробуйте оновити дані." : scoped.length ? "Змініть пріоритет або статус, щоб побачити інші результати." : checkingSelection ? "Результати з’являтимуться в міру перевірки сайтів." : campaigns.length ? "Стан останньої перевірки вказано в картці пошуку." : "Створіть перший пошук. У кожній картці будуть висновок перевірки, його джерела та статус роботи."}</p>
               {scoped.length > 0 && <button className="lf-btn lf-small" onClick={() => { setPriority("all"); setStatus("all"); }}>Скинути фільтри</button>}
             </div>}
-          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет отримують компанії з підтвердженим контактом і конкретною проблемою, пов’язаною з вашою послугою. Лише повільний сайт — не привід: він стає високим разом з іншою серйозною проблемою або коли швидкість нижча за 25 зі 100. Спершу йдуть непрацюючі сайти й домени, що закінчуються, потім компанії без сайту. Неповні відомості потрапляють на уточнення. Відкрийте «Докази й контакти», щоб перевірити висновок.</p></details>
+          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет — це 70 балів і більше, підтверджена причина й контакт. Спершу йдуть домени, що зникли чи спливають, і сайти, які не відкрилися з двох різних серверів. Компанії без сайту стають високими лише після пошуку в Google, доти вони в «Уточнити». Лише повільний сайт або відсутність онлайн-запису — не привід, а доповнення. Державні установи приховано.</p></details>
         </section>
       </div>
     </main><footer className="lf-foot"><div className="lf-container">Lead Finder <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div></footer>

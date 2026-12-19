@@ -2,7 +2,9 @@ import "./setup.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const { assessLead } = await import("../src/lib/lead-assessment.ts");
+const { assessLead: assess } = await import("../src/lib/lead-assessment.ts");
+// By default the second server agrees that a silent site is down; tests of that rule pass their own answer.
+const assessLead = (lead, service, options) => assess(lead, service, { reach: async () => ({ status: 0, error: "timeout" }), ...options });
 const clinic = { osmId: "node/123", name: "Клініка Волошка", phone: "+380501234567", email: "", website: "https://clinic.example/" };
 // A modern baseline page: mobile viewport and a description, so only what a test adds is a gap.
 const MODERN = '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Стоматологічна клініка Волошка: лікування, гігієна, імплантація.">'
@@ -94,20 +96,19 @@ test("a linked official contact page can supply a public contact", async t => {
 
 test("selling a website: no own site with a phone is a high-priority lead", async t => {
   const calls = respond(t, "");
-  const result = await assessLead({ ...clinic, website: "N/A" }, "website");
+  const result = await assessLead({ ...clinic, website: "N/A" }, "website", { city: "Львів", findSite: async () => [] });
   assert.equal(result.priority, "high");
-  assert.equal(result.confidence, "partial");
   assert.match(result.summary, /не вказано власного сайту/);
-  assert.match(result.suggestion, /Google/);
+  assert.equal(result.confidence, "verified");
   assert.deepEqual(calls, []);
 });
 
 test("selling a website: only a social profile is a high lead, without contact only review", async t => {
   respond(t, "");
-  const social = await assessLead({ ...clinic, website: "instagram.com/voloshka" }, "website");
+  const social = await assessLead({ ...clinic, website: "instagram.com/voloshka" }, "website", { city: "Львів", findSite: async () => [] });
   assert.equal(social.priority, "high");
   assert.match(social.summary, /соцмережі/);
-  assert.equal(social.evidence.at(-1).url, "https://instagram.com/voloshka");
+  assert.ok(social.evidence.some(e => e.url === "https://instagram.com/voloshka"));
   const viaField = await assessLead({ ...clinic, website: "", instagram: "https://www.instagram.com/voloshka" }, "website");
   assert.match(viaField.summary, /соцмережі/);
   const noContact = await assessLead({ ...clinic, website: "N/A", phone: "" }, "website");
@@ -130,13 +131,13 @@ test("a site that fails twice (no answer / 5xx) is a verified high lead", async 
   const dead = await assessLead(clinic, "website");
   assert.equal(dead.priority, "high");
   assert.equal(dead.confidence, "verified");
-  assert.equal(dead.summary, "Сайт компанії не відповів двічі поспіль.");
+  assert.equal(dead.summary, "Сайт компанії не відкривається: перевірено двічі з нашого сервера й ще раз з іншого (немає відповіді).");
   assert.equal(calls.length, 3); // two reads + one http:// check for a broken certificate
   t.mock.restoreAll();
   serve(t, () => new Response("bad gateway", { status: 522, headers: { "content-type": "text/html" } }));
-  const bad = await assessLead(clinic, "booking");
+  const bad = await assessLead(clinic, "booking", { reach: async () => ({ status: 522 }) });
   assert.equal(bad.priority, "high");
-  assert.equal(bad.summary, "Сайт компанії двічі не відкрився (HTTP 522).", "the same status is named once");
+  assert.equal(bad.summary, "Сайт компанії не відкривається: перевірено двічі з нашого сервера й ще раз з іншого (HTTP 522).", "the same status is named once");
 });
 
 test("one failure followed by a working page, 503 walls and our own guard are not 'dead'", async t => {
@@ -203,7 +204,7 @@ test("a plain homepage 404 twice counts as a dead site", async t => {
 
 test("a hosted menu page (choiceqr) is 'no own site' for website, but is read for booking", async t => {
   const calls = serve(t, () => page('<html><head><title>Волошка - Бронювання</title></head><body></body></html>'));
-  const site = await assessLead({ ...clinic, website: "https://voloshka.choiceqr.com" }, "website");
+  const site = await assessLead({ ...clinic, website: "https://voloshka.choiceqr.com" }, "website", { city: "Львів", findSite: async () => [] });
   assert.equal(site.priority, "high");
   assert.match(site.summary, /платформі \(voloshka\.choiceqr\.com\)/);
   assert.equal(calls.length, 0);
@@ -233,12 +234,12 @@ test("a removed branch page (deep link 404) is judged by the working home page, 
 
 test("without phone or email an Instagram/Telegram profile is the contact for a no-site lead", async t => {
   respond(t, "");
-  const ig = await assessLead({ ...clinic, website: "N/A", phone: "", instagram: "https://www.instagram.com/voloshka" }, "website");
+  const ig = await assessLead({ ...clinic, website: "N/A", phone: "", instagram: "https://www.instagram.com/voloshka" }, "website", { city: "Львів", findSite: async () => [] });
   assert.equal(ig.priority, "high");
   assert.deepEqual(ig.contact, { kind: "social", value: "https://www.instagram.com/voloshka", source: "https://www.openstreetmap.org/node/123" });
-  assert.match(ig.suggestion, /повідомленням у соцмережі/);
   const tg = await assessLead({ ...clinic, website: "N/A", phone: "", telegram: "@voloshka_dent" }, "website");
   assert.equal(tg.contact.value, "https://t.me/voloshka_dent");
+  assert.match(tg.suggestion, /повідомленням у соцмережі/);
   const none = await assessLead({ ...clinic, website: "N/A", phone: "", telegram: "not a handle!" }, "website");
   assert.equal(none.priority, "review");
 });
@@ -253,7 +254,7 @@ test("site gaps: no mobile viewport, no HTTPS, old WordPress and no contact way 
     assert.match(gaps, re);
   assert.equal(r.priority, "high");
   assert.equal(r.confidence, "verified");
-  assert.equal(r.summary, "На сайті немає: HTTPS, мобільної версії, оновлень безпеки (WordPress 4.9), зворотного зв'язку, оновлень з 2016 року.");
+  assert.equal(r.summary, "На сайті немає: HTTPS, мобільної версії, свіжої версії системи (WordPress 4.9), зворотного зв'язку, оновлень з 2016 року.");
   assert.match(r.suggestion, /^Запропонуйте /);
   assert.ok(r.evidence.some(e => /Сайт · Не адаптований/.test(e.label)));
 });
@@ -292,9 +293,9 @@ const contactable = '<a href="tel:+380501234567">050 123 45 67</a><a href="https
 test("online booking: a dentist site without any booking control is missing online booking", async t => {
   serve(t, () => page(html(contactable)));
   const r = await assessLead({ ...clinic, type: "dentist" }, "website");
-  assert.match(gapsOf(r).join(" | "), /!Немає онлайн-запису/);
-  assert.equal(r.priority, "high");
-  assert.equal(r.summary, "На сайті немає: онлайн-запису.");
+  assert.match(gapsOf(r).join(" | "), /^(?!.*!Немає онлайн-запису).*Немає онлайн-запису/);
+  assert.notEqual(r.priority, "high", "a missing booking form is a bonus, not a reason");
+  assert.equal(r.summary, "Сайт працює, але є що покращити (1 пункт).");
   assert.equal(r.suggestion, "Запропонуйте додати онлайн-запис.");
 });
 
@@ -307,7 +308,7 @@ test("online booking: a 'Записатися' button or a booking widget counts
   t.mock.restoreAll();
   serve(t, () => page(html(contactable)));
   assert.doesNotMatch(gapsOf(await assessLead({ ...clinic, type: "pharmacy" }, "website")).join(" | "), /онлайн/);
-  assert.match(gapsOf(await assessLead({ ...clinic, type: "hotel" }, "website")).join(" | "), /!Немає онлайн-бронювання/);
+  assert.match(gapsOf(await assessLead({ ...clinic, type: "hotel" }, "website")).join(" | "), /Немає онлайн-бронювання/);
 });
 
 test("PageSpeed: a slow mobile score becomes a gap with a report link; without a key Google is not called", async t => {
@@ -367,7 +368,7 @@ test("dead site causes: a lapsed domain (NXDOMAIN) and a broken HTTPS certificat
   assert.match(ssl.summary, /^Сайт не відкривається по HTTPS \(помилка сертифіката\)/);
   t.mock.restoreAll();
   serve(t, () => page("x", 526));
-  assert.match((await assessLead(clinic, "website")).summary, /помилку SSL-сертифіката \(HTTP 526\)/);
+  assert.match((await assessLead(clinic, "website", { reach: async () => ({ status: 0, error: "tls" }) })).summary, /помилка сертифіката/);
 });
 
 test("real-browser probe: its score and phone screenshot are used; Google is not called; a failed probe is harmless", async t => {
@@ -408,10 +409,22 @@ test("an open copyright range finished by a script is not an old site; a closed 
   assert.match(gapsOf(await assessLead(clinic, "website")).join(" | "), /давно не оновлювався \(у футері © 2019\)/);
 });
 
-test("WordPress version is read from core files when the generator tag is hidden", async t => {
-  const core = '<script src="/wp-includes/js/jquery/jquery.js?ver=4.9.8"></script><script src="/wp-includes/js/wp-embed.min.js?ver=4.9.8"></script>';
-  serve(t, () => page(html('<a href="tel:+380501234567">Подзвонити</a><a href="https://t.me/x">Telegram</a>', "Волошка", MODERN + core)));
-  assert.match(gapsOf(await assessLead(clinic, "website")).join(" | "), /!WordPress 4\.9 — версія без оновлень безпеки/);
+test("WordPress version: only the generator, the feed or a core file count, never a bundled library", async t => {
+  const body = '<a href="tel:+380501234567">Подзвонити</a><a href="https://t.me/x">Telegram</a>';
+  const check = async (head, feed) => {
+    serve(t, url => url.pathname === "/feed/" ? new Response(feed || "", { status: feed ? 200 : 404, headers: { "content-type": "application/rss+xml" } }) : page(html(body, "Волошка", MODERN + head)));
+    const gaps = gapsOf(await assessLead(clinic, "website")).join(" | ");
+    t.mock.restoreAll();
+    return gaps;
+  };
+  const player = '<script src="/wp-includes/js/mediaelement/mediaelement-and-player.min.js?ver=4.2.17"></script><link rel="stylesheet" href="/wp-includes/js/mediaelement/mediaelementplayer-legacy.min.css?ver=4.2.17">';
+  assert.doesNotMatch(await check(player), /WordPress/);
+  // burhan.ua: theme generators come first, the real version is 7.1.5.
+  assert.doesNotMatch(await check('<meta name="generator" content="DahzFramework 2.2.0"><meta name="generator" content="WordPress 7.1.5">' + player), /WordPress/);
+  assert.match(await check('<meta name="generator" content="Theme 1"><meta name="generator" content="WordPress 4.9.8">'), /!WordPress 4\.9 — дуже стара версія/);
+  assert.match(await check('<link rel="stylesheet" href="/wp-includes/css/dist/block-library/style.min.css?ver=5.2.1">'), /!WordPress 5\.2/);
+  assert.match(await check(player, "<rss><generator>https://wordpress.org/?v=5.1.3</generator></rss>"), /!WordPress 5\.1/);
+  assert.doesNotMatch(await check('<meta name="generator" content="WordPress 6.4">'), /WordPress/, "one major version behind is fine");
 });
 
 test("the domain spelling the company name confirms the site when the page title does not", async t => {
@@ -426,22 +439,46 @@ test("the domain spelling the company name confirms the site when the page title
 
 test("a QR-menu platform page instead of a site is a hot lead", async t => {
   respond(t, "");
-  const r = await assessLead({ ...clinic, website: "https://qrboss.com.ua/poverh.restobar" }, "website");
+  const r = await assessLead({ ...clinic, website: "https://qrboss.com.ua/poverh.restobar" }, "website", { city: "Львів", findSite: async () => [] });
   assert.equal(r.priority, "high");
   assert.match(r.summary, /платформі \(qrboss\.com\.ua\)/);
 });
 
-test("a resolving domain that is silent twice gets a slower third try before it is called dead", async t => {
-  let n = 0;
-  t.mock.method(globalThis, "fetch", async input => {
-    const url = new URL(input);
-    if (url.hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] });
-    if (++n <= 2) throw new TypeError("fetch failed");
-    return page(html('<a href="tel:+380501234567">Подзвонити</a><a href="https://t.me/x">Telegram</a>'));
-  });
-  const r = await assessLead(clinic, "website");
-  assert.doesNotMatch(r.summary, /не відкрився/);
-  assert.ok(r.evidence.some(e => /Третя перевірка .* HTTP 200/.test(e.label)));
+test("a site that opens only from the second server is not dead and is judged by what that server saw", async t => {
+  serve(t, () => { throw new TypeError("fetch failed"); });
+  const body = html('<a href="tel:+380501234567">Подзвонити</a><a href="https://t.me/x">Telegram</a><a href="/contacts">Контакти</a>');
+  const r = await assessLead(clinic, "website", { reach: async url => ({ status: 200, url, html: body }) });
+  assert.equal(r.kind, "site");
+  assert.equal(r.priority, "low");
+  assert.ok(r.evidence.some(e => /Друга перевірка.*основний сервер до нього не достукався/.test(e.label)));
+});
+
+test("without the second opinion, or behind a bot wall, a silent site is never called dead", async t => {
+  serve(t, () => { throw new TypeError("fetch failed"); });
+  for (const reach of [undefined, async () => null, async () => { throw new Error("down"); }]) {
+    const r = await assessLead(clinic, "website", { reach });
+    assert.notEqual(r.kind, "dead");
+    assert.equal(r.priority, "review");
+    assert.match(r.summary, /ще не підтверджено/);
+  }
+  const wall = await assessLead(clinic, "website", { reach: async () => ({ status: 403 }) });
+  assert.notEqual(wall.kind, "dead");
+  assert.match(wall.summary, /захист від ботів/);
+});
+
+test("a lapsed domain needs both resolvers to agree", async t => {
+  for (const [google, gone] of [[3, true], [0, false]]) {
+    t.mock.method(globalThis, "fetch", async input => {
+      const { hostname } = new URL(input);
+      if (hostname === "cloudflare-dns.com") return Response.json({ Status: 3 });
+      if (hostname === "dns.google") return Response.json({ Status: google });
+      throw new TypeError("fetch failed");
+    });
+    const r = await assessLead(clinic, "website", { reach: async () => null });
+    assert.equal(r.reason === "domain_gone", gone);
+    if (gone) assert.deepEqual([r.priority, r.score], ["high", 92]);
+    t.mock.restoreAll();
+  }
 });
 
 test("a closed Google business.site is named as such", async t => {
@@ -627,26 +664,18 @@ test("Yandex.Metrica is named as a blocked Russian service", async t => {
 });
 
 // ---- rules from the 19.12 field test ----
-test("speed: below 25 is a reason on its own; below 50 only together with another serious gap", async t => {
+test("speed alone is never a reason: 35 points at most; with another serious gap it is one more argument", async t => {
   serve(t, okSite);
-  const at = score => assessLead(clinic, "website", { probe: async () => ({ score }) });
-  assert.equal((await at(24)).priority, "high");
-  for (const score of [25, 35, 49]) {
-    const r = await at(score);
-    assert.notEqual(r.priority, "high", "score " + score);
-    assert.match(r.summary, /^Сайт працює, але є що покращити/);
+  for (const score of [8, 24, 35, 49]) {
+    const r = await assessLead(clinic, "website", { probe: async () => ({ score }) });
+    assert.equal(r.priority, "low", "score " + score);
+    assert.ok(r.score <= 35, r.score);
   }
   const both = await assessLead(clinic, "website", { now: NOW, probe: async () => ({ score: 35 }), domainInfo: async () => inDays(10) });
   assert.equal(both.priority, "high");
   assert.match(both.summary, /домену.*швидкості на телефоні \(35\/100\)/);
-});
-
-test("a silent site with a live domain is reported by the real number of tries", async t => {
-  t.mock.method(globalThis, "fetch", async input => {
-    if (new URL(input).hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] });
-    throw new TypeError("fetch failed");
-  });
-  assert.equal((await assessLead(clinic, "website")).summary, "Сайт компанії не відповів тричі поспіль.");
+  const failed = await assessLead(clinic, "website", { probe: async () => { throw new Error("down"); } });
+  assert.ok(failed.evidence.some(e => /Швидкість не виміряно/.test(e.label)));
 });
 
 const blog = '<html><head><title>Блог про здоров’я зубів</title>' + MODERN.replace(/Стоматологічна клініка Волошка/, "Блог") + '</head><body><h1>Як чистити зуби</h1><p>' + "Поради щодо догляду за зубами та яснами для всієї родини. ".repeat(12) + '</p>';
@@ -685,4 +714,57 @@ test("companies without a site are told apart by what is known about them", asyn
   const rich = await assessLead({ ...base, phone: "+380671234567", branches: 3, address: "вул. Зелена, 5", openingHours: "Mo-Fr", sources: ["osm", "overture"] }, "website");
   assert.ok(plain.score < mobile.score && mobile.score < rich.score, [plain.score, mobile.score, rich.score].join(" < "));
   assert.ok(rich.score < 91, "below a dead site with a phone");
+});
+
+test("a magazine on the company's address, confirmed in the browser, is a lost domain", async t => {
+  const links = Array.from({ length: 6 }, (_, i) => '<a href="/category/post-' + i + '">Стаття ' + i + '</a>').join("");
+  serve(t, () => page(blog + links + "</body></html>"));
+  const lost = await assessLead(clinic, "website", { probe: async () => ({ score: 40, html: blog + links + "</body></html>" }) });
+  assert.deepEqual([lost.kind, lost.priority, lost.score], ["lost-domain", "high", 85]);
+  const scripted = await assessLead(clinic, "website", { probe: async () => ({ score: 40, html: blog + links + "<p>050 123 45 67</p></body></html>" }) });
+  assert.equal(scripted.kind, "foreign", "the phone appears once scripts run");
+  const unseen = await assessLead(clinic, "website", { probe: async () => { throw new Error("busy"); } });
+  assert.equal(unseen.kind, "foreign");
+});
+
+test("a public body is recognised by its own site, a lawyer who mentions one is not", async t => {
+  const own = "<p>" + "Запис на прийом до лікаря щодня. ".repeat(20) + "</p>";
+  serve(t, () => page(html(contactable + own + "<footer>КНП «СТОМАТОЛОГІЧНА ПОЛІКЛІНІКА № 1» ДМР</footer>", "Стоматологическая поликлиника")));
+  const state = await assessLead({ ...clinic, name: "Стоматологическая поликлиника 1" }, "website");
+  assert.deepEqual([state.kind, state.priority, state.score], ["public", "low", 0]);
+  t.mock.restoreAll();
+  serve(t, () => page(html(contactable + "<p>Представляли КНП «Міська лікарня» у суді.</p>" + own)));
+  assert.equal((await assessLead(clinic, "website")).kind, "site");
+  serve(t, () => { throw new Error("no request is needed"); });
+  assert.equal((await assessLead({ ...clinic, name: "Urząd Miasta Krakowa" }, "website")).kind, "public");
+});
+
+test("no site: a web search confirms it, finds the real site, or is ignored when it fails", async t => {
+  serve(t, url => page(html(contactable + "<p>Львів, +38 050 123 45 67</p>", url.hostname === "voloshka.example" ? "Волошка" : "Інші")));
+  const lead = { ...clinic, website: "N/A" };
+  const search = hits => assessLead(lead, "website", { city: "Львів", country: "ua", findSite: async () => hits });
+  const unchecked = await assessLead(lead, "website");
+  assert.deepEqual([unchecked.priority, unchecked.score <= 65], ["review", true]);
+  const none = await search([{ url: "https://www.facebook.com/voloshka", title: "Волошка", snippet: "050 123 45 67" }, { url: "https://doc.ua/voloshka", title: "Волошка", snippet: "" }]);
+  assert.deepEqual([none.priority, none.confidence], ["high", "verified"]);
+  assert.ok(none.score >= 75 && none.score <= 80, none.score);
+  const found = await search([{ url: "https://voloshka.example/kontakty", title: "Волошка", snippet: "" }]);
+  assert.deepEqual([found.kind, found.foundWebsite], ["site", "https://voloshka.example/"]);
+  const broken = await assessLead(lead, "website", { city: "Львів", findSite: async () => { throw new Error("quota"); } });
+  assert.equal(broken.priority, "review");
+});
+
+test("a lead named only by its niche or street is never hot", async t => {
+  for (const name of ["Зубы", "Сичеславская Набережная 27", "Стоматология"]) {
+    const r = await assessLead({ ...clinic, name, website: "N/A" }, "website", { city: "Дніпро", findSite: async () => [] });
+    assert.equal(r.priority, "review", name);
+  }
+});
+
+test("messengers depend on the country", async t => {
+  serve(t, () => page(html('<a href="tel:+48501234567">x</a><form><input type="tel"><textarea></textarea></form>')));
+  const gaps = async country => gapsOf(await assessLead(clinic, "website", { country })).join(" | ");
+  assert.match(await gaps("ua"), /Telegram, Viber/);
+  assert.match(await gaps("pl"), /месенджерів \(WhatsApp\)/);
+  assert.doesNotMatch(await gaps("us"), /месенджерів/);
 });

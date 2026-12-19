@@ -29,9 +29,9 @@ export function nameKey(name: string): string {
 }
 
 /** "Стоматологія", "Клініка стоматології": only generic words, so the name alone proves nothing. */
-const genericOnly = (name: string) =>
+export const genericOnly = (name: string, more?: RegExp) =>
   name.toLowerCase().normalize("NFKC").replace(/['’ʼ`‘"«»“”]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean)
-    .every(w => GENERIC.has(w) || /^(стоматолог|клінік|клиник|салон|готел|гостиниц|кафе|ресторан|аптек|магазин)/.test(w));
+    .every(w => GENERIC.has(w) || more?.test(w) || /^(стоматолог|клінік|клиник|салон|готел|гостиниц|кафе|ресторан|аптек|магазин)/.test(w));
 
 function editDistance(a: string, b: string): number {
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);

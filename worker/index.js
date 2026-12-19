@@ -1,10 +1,10 @@
 import nextWorker from "../.open-next/worker.js";
 import { DurableObject } from "cloudflare:workers";
-import { Workspace, reportClient, workspaceRequest } from "./workspace.js";
+import { LANGUAGES, Workspace, reportClient, workspaceRequest } from "./workspace.js";
 import { renderReport, REPORT_HEADERS } from "./report.js";
 import { geocodeCity, discoverBusinessesAt } from "../src/lib/osm-search.ts";
 import { assessLead, domainExpiry } from "../src/lib/lead-assessment.ts";
-import { httpFailure } from "../src/lib/failures.ts";
+import { SourceError, httpFailure } from "../src/lib/failures.ts";
 import { budgetClient, parseRates } from "./usage.js";
 
 export * from "../.open-next/worker.js";
@@ -19,6 +19,32 @@ async function probeSite(env, url) {
   });
   if (!response.ok) throw httpFailure("probe", response);
   return response.json();
+}
+
+// The same address opened from the VPS: proof that a site is down for everyone, not only for Cloudflare.
+async function reachSite(env, url) {
+  const response = await fetch(env.PROBE_URL.replace(/\/$/, "") + "/reach", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + env.PROBE_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+    signal: AbortSignal.timeout(40_000),
+  });
+  if (!response.ok) throw httpFailure("reach", response);
+  return response.json();
+}
+
+// Google results through serper.dev; works only when the owner has set the SERPER_API_KEY secret.
+async function searchWeb(key, query, country) {
+  const response = await fetch("https://google.serper.dev/search", {
+    method: "POST",
+    headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+    body: JSON.stringify({ q: query, gl: country, hl: country === "ua" ? "uk" : LANGUAGES[country]?.code || "en" }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) throw httpFailure("websearch", response);
+  const { organic } = await response.json();
+  if (!Array.isArray(organic)) throw new SourceError("websearch: неочікувана відповідь", { kind: "temporary", source: "websearch" });
+  return organic.map((hit) => ({ url: String(hit.link || ""), title: String(hit.title || ""), snippet: String(hit.snippet || "") }));
 }
 
 // Offer letter drafted by Claude on the VPS (/home/claude/writer, no tools). A failure -> the workspace uses a template.
@@ -38,9 +64,12 @@ export class LeadWorkspace extends DurableObject {
     super(ctx, env);
     this.workspace = new Workspace(ctx.storage, {
       geocodeCity,
-      assessLead: (business, service, measure) =>
+      assessLead: (business, service, measure, place) =>
         assessLead(business, service, {
+          ...place,
           measure,
+          reach: env.PROBE_URL && env.PROBE_TOKEN ? (url) => reachSite(env, url) : undefined,
+          findSite: env.SERPER_API_KEY ? (query, country) => searchWeb(env.SERPER_API_KEY, query, country) : undefined,
           pageSpeedKey: env.GOOGLE_PAGESPEED_API_KEY,
           probe: env.PROBE_URL && env.PROBE_TOKEN ? (url) => probeSite(env, url) : undefined,
           domainInfo: domainExpiry,

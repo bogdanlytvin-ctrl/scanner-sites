@@ -28,6 +28,9 @@ function service(overrides = {}) {
         ...budgetClient(ns),
         ...overrides,
       }));
+      // Letters need a sender's contacts.
+      if (name.startsWith("user:") && !objects.get(name).setting("sender"))
+        objects.get(name).sql.exec("INSERT INTO settings VALUES('sender',?)", JSON.stringify({ name: "Тест", phone: "+380501112233" }));
       return { fetch: (url, init) => objects.get(name).fetch(new Request(url, init)) };
     },
   };

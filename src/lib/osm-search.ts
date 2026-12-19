@@ -1563,7 +1563,7 @@ function parseOverpassResults(elements: any[]): OSMResult[] {
   const atLocation = new Map<string, OSMResult>();
 
   for (const el of elements) {
-    const mapName = typeof el?.tags?.name === "string" ? el.tags.name.trim() : "";
+    const mapName = ["name", "name:uk", "name:ru", "name:en"].map(key => el?.tags?.[key]).find(n => typeof n === "string" && n.trim())?.trim() || "";
     if (!mapName) continue;
     // A Russian spelling gives way to the Ukrainian one; Latin brand names stay as they are.
     const ukName = typeof el.tags["name:uk"] === "string" && /[а-яёіїєґ]/i.test(mapName) ? el.tags["name:uk"].trim() : "";
@@ -1706,13 +1706,13 @@ function buildAddress(tags: Record<string, string> | undefined): string {
   if (!tags) return "N/A";
   const parts: string[] = [];
 
-  const street = tags["addr:street"];
+  const street = tags["addr:street:uk"] || tags["addr:street"];
   const number = tags["addr:housenumber"];
   if (street) {
     parts.push(number ? `${street} ${number}` : street);
   }
 
-  const city = tags["addr:city"] || tags["addr:town"] || tags["addr:village"];
+  const city = tags["addr:city:uk"] || tags["addr:city"] || tags["addr:town"] || tags["addr:village"];
   if (city) parts.push(city);
 
   const postcode = tags["addr:postcode"];

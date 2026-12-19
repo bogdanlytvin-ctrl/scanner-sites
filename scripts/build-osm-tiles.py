@@ -24,7 +24,7 @@ karaoke_box hookah_lounge internet_cafe coworking_space events_venue studio mark
 bicycle_rental boat_rental vehicle_inspection public_bath""".split())
 FIELDS = CATEGORIES | set("""name name:uk name:en cuisine website contact:website url phone contact:phone
 contact:mobile email contact:email contact:facebook contact:instagram contact:telegram opening_hours
-addr:street addr:housenumber addr:city addr:town addr:village addr:postcode""".split())
+addr:street addr:street:uk addr:city:uk addr:housenumber addr:city addr:town addr:village addr:postcode""".split())
 PRIMARY = ("shop", "amenity", "healthcare", "craft", "office", "tourism", "leisure")
 
 

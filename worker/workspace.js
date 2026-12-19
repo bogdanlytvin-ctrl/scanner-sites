@@ -1,5 +1,5 @@
 import { SourceError, classify, retryDelay } from "../src/lib/failures.ts";
-import { isPublicBody, refreshSaved } from "../src/lib/lead-rules.ts";
+import { isEmptyEntry, isPublicBody, refreshSaved, withoutBlanks } from "../src/lib/lead-rules.ts";
 import { Budget, Ledger, SEARCHES_PER_DAY } from "./usage.js";
 
 // All user records live in a separate SQLite-backed Durable Object per private session.
@@ -159,6 +159,18 @@ const sha = async (value) =>
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 
+/** The language a company's first letter is written in; elsewhere English. */
+export const LANGUAGES = {
+  ua: { code: "uk", name: "українська" }, pl: { code: "pl", name: "польська" }, de: { code: "de", name: "німецька" }, at: { code: "de", name: "німецька" }, ch: { code: "de", name: "німецька" },
+  cz: { code: "cs", name: "чеська" }, sk: { code: "sk", name: "словацька" }, fr: { code: "fr", name: "французька" }, be: { code: "fr", name: "французька" }, es: { code: "es", name: "іспанська" },
+  it: { code: "it", name: "італійська" }, pt: { code: "pt", name: "португальська" }, nl: { code: "nl", name: "нідерландська" }, ro: { code: "ro", name: "румунська" }, md: { code: "ro", name: "румунська" },
+  hu: { code: "hu", name: "угорська" }, lt: { code: "lt", name: "литовська" }, lv: { code: "lv", name: "латиська" }, ee: { code: "et", name: "естонська" }, bg: { code: "bg", name: "болгарська" },
+};
+const languageOf = (country) => LANGUAGES[country || "ua"] || { code: "en", name: "англійська" };
+const PRICE_LINES = {
+  uk: "Орієнтовна вартість: ", pl: "Orientacyjny koszt: ", de: "Ungefähre Kosten: ", cs: "Orientační cena: ", sk: "Orientačná cena: ", fr: "Prix indicatif : ", es: "Precio orientativo: ", it: "Prezzo indicativo: ",
+  pt: "Preço indicativo: ", nl: "Indicatieve prijs: ", ro: "Preț orientativ: ", hu: "Tájékoztató ár: ", lt: "Orientacinė kaina: ", lv: "Orientējošā cena: ", et: "Ligikaudne hind: ", bg: "Ориентировъчна цена: ", en: "Approximate cost: ",
+};
 /** Facts about a lead for the offer writer: only what the check found, nothing invented. */
 export function offerFacts(lead, campaign) {
   const site = filled(lead.website);
@@ -167,6 +179,7 @@ export function offerFacts(lead, campaign) {
   const situation = !site
     ? lead.kind === "social" || lead.contact?.kind === "social" ? "немає власного сайту, лише сторінка в соцмережі" : "немає власного сайту"
     : lead.kind === "social" ? "немає власного сайту, лише сторінка на платформі"
+    : lead.kind === "lost-domain" ? "посилання з карти веде на чужий сайт"
     : lead.kind === "foreign" ? "посилання з карти, можливо, веде на чужий сайт"
     : broken ? "сайт не працює"
     : "сайт працює, але є що покращити";
@@ -174,6 +187,7 @@ export function offerFacts(lead, campaign) {
     name: lead.name,
     city: campaign?.city || "",
     niche: campaign?.query || "",
+    language: languageOf(campaign?.country).name,
     website: site ? lead.website : "",
     situation,
     summary: lead.summary || "",
@@ -185,6 +199,17 @@ export function offerFacts(lead, campaign) {
 
 /** Plain offer used when Claude on the VPS is unavailable. */
 export function templateOffer(f) {
+  // Without Claude there is no translator: abroad a short English letter is safer than a Ukrainian one.
+  if (f.language && f.language !== "українська")
+    return {
+      subject: "Website for " + f.name,
+      text: ["Hello! I am a web developer and I was looking at local companies" + (f.city ? " in " + f.city : "") + ".",
+        f.situation.startsWith("немає власного") ? "I noticed that " + f.name + " does not seem to have its own website."
+          : f.situation === "сайт не працює" ? "I noticed that the website of " + f.name + " does not open at the moment."
+          : f.situation.startsWith("посилання") ? "I noticed that the website link of " + f.name + " on the map leads to a page without your name or phone number."
+          : "I looked at the website of " + f.name + " and have a few ideas that could bring you more enquiries.",
+        "If you are interested, I can show you for free how it could look.", "[Ваше ім'я], [телефон]"].join("\n\n"),
+    };
   const where = f.city ? " у місті " + f.city : "";
   const lines = ["Добрий день! Я веб-розробник, переглядав компанії" + where + "."];
   if (!f.website || f.situation.startsWith("немає власного")) {
@@ -612,7 +637,8 @@ export class Workspace {
       lcp: probe.match(/основний вміст за ([^·]+?)\s*(?:·|$)/)?.[1] || "",
       checkedAt: lead.checkedAt,
       shot: shot && shot.length < 450_000 ? shot : null,
-      sender: this.sender(),
+      // Prices are for the letters only.
+      sender: this.sender() && (({ priceWebsite, priceBooking, ...contacts }) => contacts)(this.sender()),
     };
   }
   async report(lead) {
@@ -745,6 +771,10 @@ export class Workspace {
     // The page names the letter it shows: a stale tab must not replace a text it has never seen.
     if (lead.draft && (lead.draft.revision ?? lead.draft.at) !== seen)
       return failure("Лист уже змінено в іншій вкладці, тому його не перезаписано. Оновіть сторінку й перегляньте його.", 409);
+    const sender = this.sender();
+    const reachAt = sender && (sender.phone || sender.telegram || sender.email);
+    if (!sender?.name || !reachAt)
+      return failure("Спершу заповніть «Мої контакти для звітів»: ім'я і телефон, Telegram або пошту. Ними буде підписано лист.", 409);
     const day = Math.floor(Date.now() / DAY),
       key = "drafts:" + day,
       used = () => Number(this.transient(key) || 0);
@@ -770,14 +800,16 @@ export class Workspace {
     }
     const text = typeof written?.text === "string" ? written.text.trim().slice(0, 3000) : "";
     // Sign with the sender's own contacts when they are filled in.
-    const sender = this.sender();
-    const signature = sender && [sender.name, sender.phone || sender.telegram || sender.email].filter(Boolean).join(", ");
+    const campaign = this.get(lead.campaignId);
+    const price = lead.service === "booking" ? sender.priceBooking : sender.priceWebsite;
+    const signature = (price ? PRICE_LINES[languageOf(campaign?.country).code] + price + "\n\n" : "") + sender.name + ", " + reachAt;
     const draft = text
-      ? { subject: clean(written.subject, 120), text, source: "claude", at: iso() }
+      ? { subject: clean(written.subject, 120), text, source: "claude", at: iso(), ...(clean(written.translation, 3000) && { translation: clean(written.translation, 3000) }) }
       : { ...templateOffer(facts), source: "template", at: iso() };
-    if (signature) draft.text = draft.text.replace("[Ваше ім'я], [телефон]", signature);
+    draft.text = draft.text.includes("[Ваше ім'я], [телефон]")
+      ? draft.text.replace("[Ваше ім'я], [телефон]", () => signature) : draft.text.trimEnd() + "\n\n" + signature;
     if (lead.report?.token && origin && !draft.text.includes(lead.report.token)) {
-      const link = "\n\nКоротко, що саме я помітив: " + origin + "/r/" + lead.report.token;
+      const link = "\n\n" + (languageOf(campaign?.country).code === "uk" ? "Коротко, що саме я помітив: " : "") + origin + "/r/" + lead.report.token;
       draft.text = draft.text.slice(0, 3000 - link.length).trimEnd() + link;
     }
     // The lead may have been re-checked while Claude was writing: attach the draft to the current row.
@@ -881,7 +913,7 @@ export class Workspace {
       const stored = this.sender() || {};
       // The page sends every field (the previous release replaces them all) and names the ones the user changed.
       if (Array.isArray(data.changed)) for (const field of Object.keys(raw)) if (!data.changed.includes(field)) delete raw[field];
-      for (const field of ["name", "phone", "email", "telegram", "site"]) {
+      for (const field of ["name", "phone", "email", "telegram", "site", "priceWebsite", "priceBooking"]) {
         if (!Object.hasOwn(raw, field)) raw[field] = stored[field] || "";
       }
       const sender = {
@@ -890,6 +922,8 @@ export class Workspace {
         email: /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(clean(raw.email, 120)) ? clean(raw.email, 120) : "",
         telegram: /^@?[A-Za-z0-9_]{4,40}$/.test(clean(raw.telegram, 41)) ? clean(raw.telegram, 41) : "",
         site: /^https?:\/\/[^\s<>"]+$/.test(clean(raw.site, 200)) ? clean(raw.site, 200) : "",
+        priceWebsite: clean(raw.priceWebsite, 60),
+        priceBooking: clean(raw.priceBooking, 60),
       };
       this.sql.exec("INSERT OR REPLACE INTO settings VALUES('sender',?)", JSON.stringify(sender));
       return;
@@ -1043,7 +1077,7 @@ export class Workspace {
           discovery.savedAt.slice(0, 10) +
           ".";
       }
-      const businesses = discovery.businesses;
+      const businesses = discovery.businesses.map(withoutBlanks);
       c.source = discovery.source;
       c.sourceNote = discovery.note || "";
       c.sourceDate = discovery.asOf || null;
@@ -1058,8 +1092,11 @@ export class Workspace {
           }),
       );
       const everyone = groupBranches(shareBrandSites(businesses));
-      const groups = everyone.filter((b) => seen.has(b.osmId) || !isPublicBody(b.name, b.type));
-      c.skipped = everyone.length - groups.length;
+      const useful = everyone.filter((b) => seen.has(b.osmId) || !isPublicBody(b.name, b.type));
+      c.skipped = everyone.length - useful.length;
+      // Entries named "Стоматологія" or by a street, with nobody to call: nothing to work with.
+      const groups = useful.filter((b) => seen.has(b.osmId) || !isEmptyEntry(b));
+      c.nameless = useful.length - groups.length;
       // Cards of branches now folded into a chain card go away unless the user already worked on them.
       for (const g of groups)
         for (const osmId of g.branchIds) {
@@ -1138,17 +1175,21 @@ export class Workspace {
     this.save(c, Date.now() + 5 * MINUTE);
     let problem = null, measured = false;
     const measure = async (resource, call) => {
-      measured = true;
+      const helper = resource === "reach" || resource === "websearch";
+      if (!helper) measured = true;
       try {
         const result = await this.metered({
           resource, op: [resource, c.version, b.osmId, b.retryAt ? 1 : 0, b.starts].join(":"), campaign: c.id,
           wanted: () => this.syncCadence(c),
         }, call);
-        problem = null;
+        if (resource !== "websearch") problem = null;
         return result;
       } catch (error) {
-        problem = classify(error);
-        throw problem;
+        const failed = classify(error);
+        // Without the web search the card just stays unconfirmed: not a reason to check everything again.
+        if (resource === "websearch") console.warn("[check] websearch", failed.kind, failed.message);
+        else problem = failed;
+        throw failed;
       }
     };
     const started = Date.now();
@@ -1156,7 +1197,7 @@ export class Workspace {
     let assessment;
     try {
       if (b.starts > 3) throw new SourceError("Перевірка перервалася кілька разів", { kind: "permanent", source: "site" });
-      assessment = await this.services.assessLead(b, c.service, measure);
+      assessment = await this.services.assessLead(b, c.service, measure, { city: c.city, country: c.country });
       finished(assessment.incomplete === "busy" ? "failed" : "ok", { ms: Date.now() - started });
     } catch (error) {
       problem = classify(error, "site");
@@ -1180,14 +1221,16 @@ export class Workspace {
     const { screenshot, incomplete, retryAfterMs, ...result } = assessment;
     if (incomplete === "busy") problem ||= new SourceError("Сайт тимчасово не відповідає", { kind: "temporary", source: "site", retryAfterMs });
     // A check cut short must not replace a complete earlier one of the same site; it is only noted for the rotation.
-    const same = previous.website === b.website && previous.service === c.service;
+    const same = (previous.website === b.website || Boolean(previous.foundWebsite && !b.website)) && previous.service === c.service;
     // After a month the old measurement says little, so the partial but current one wins.
     const recent = Date.parse(previous.checkedAt) > Date.now() - 30 * DAY;
     // Only a check that reached the measuring step can be cut short: a dead or changed site is news, not a failure.
     const scored = (lead) => (lead.evidence || []).some((e) => /\(телефон, Lighthouse\) · \d{1,3}\/100/.test(e.label));
-    const keep = same && recent && (measured || problem || incomplete) && !scored(result) &&
+    // A verified verdict about the address itself (dead, lost, public) replaces any older measurement.
+    const news = result.confidence === "verified" && !["site", "unclear"].includes(result.kind || "unclear");
+    const keep = !news && same && recent && (measured || problem || incomplete) && !scored(result) &&
       (scored(previous) || Boolean(previous.shot && (problem || incomplete) && !screenshot));
-    const keepShot = same && Boolean(previous.shot) && !screenshot && (keep || measured);
+    const keepShot = !news && same && Boolean(previous.shot) && !screenshot && (keep || measured);
     if (screenshot) this.sql.exec("INSERT OR REPLACE INTO shots VALUES(?,?,?)", id, c.id, screenshot);
     else if (!keepShot) this.sql.exec("DELETE FROM shots WHERE id=?", id);
     const lead = {
@@ -1197,7 +1240,7 @@ export class Workspace {
       service: c.service,
       osmId: b.osmId,
       name: b.name,
-      website: b.website,
+      website: (keep ? previous.foundWebsite : result.foundWebsite) || b.website,
       phone: b.phone,
       email: b.email,
       address: b.address,

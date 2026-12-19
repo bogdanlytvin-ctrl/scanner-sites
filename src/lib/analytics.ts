@@ -2,7 +2,7 @@
 // leads bring replies, and recent activity. Pure functions so the page and tests share them.
 
 export type AnalyticsLead = {
-  campaignId: string; status: string; priority: string; kind?: string; statusAt?: string;
+  campaignId: string; status: string; priority: string; kind?: string; expiry?: { what: string; date: string }; checkedAt?: string; statusAt?: string;
   history?: { status: string; at: string }[];
 };
 export type AnalyticsCampaign = { id: string; query: string; city: string };
@@ -16,8 +16,12 @@ export function reached(l: AnalyticsLead): number {
 
 export const KIND_NAMES: Record<string, string> = {
   "no-site": "Немає сайту", social: "Лише соцмережа", dead: "Сайт не працює", closed: "Закритий сайт Google",
-  placeholder: "Заглушка замість сайту", site: "Сайт з недоліками", foreign: "Можливо, чужий сайт", unclear: "Без висновку",
+  placeholder: "Заглушка замість сайту", site: "Сайт з недоліками", foreign: "Можливо, чужий сайт", "lost-domain": "Веде на чужий сайт", expiry: "Домен чи SSL спливає", public: "Держустанова", unclear: "Без висновку",
 };
+
+/** What the letter is about: a lapsing domain comes before the faults of the same site. */
+const reasonOf = (l: AnalyticsLead) =>
+  l.expiry && Date.parse(l.expiry.date) - Date.parse(l.checkedAt || "") <= 30 * 86_400_000 ? "expiry" : l.kind || "unclear";
 
 type Row = { key: string; label: string; leads: number; hot: number; contacted: number; replied: number; won: number; replyRate: number | null };
 const row = (key: string, label: string, leads: AnalyticsLead[]): Row => {
@@ -34,8 +38,8 @@ export function salesAnalytics(leads: AnalyticsLead[], campaigns: AnalyticsCampa
   const total = row("all", "Усі", leads);
   const byCampaign = campaigns.map(c => row(c.id, c.query + " · " + c.city, leads.filter(l => l.campaignId === c.id)))
     .filter(r => r.leads).sort((a, b) => b.replied - a.replied || b.hot - a.hot);
-  const kinds = [...new Set(leads.map(l => l.kind || "unclear"))];
-  const byKind = kinds.map(k => row(k, KIND_NAMES[k] || k, leads.filter(l => (l.kind || "unclear") === k)))
+  const kinds = [...new Set(leads.map(reasonOf))];
+  const byKind = kinds.map(k => row(k, KIND_NAMES[k] || k, leads.filter(l => reasonOf(l) === k)))
     .filter(r => r.contacted).sort((a, b) => (b.replyRate ?? 0) - (a.replyRate ?? 0));
   // Activity: status changes in the last 7 / 30 days, from the history.
   const events = leads.flatMap(l => l.history || []);

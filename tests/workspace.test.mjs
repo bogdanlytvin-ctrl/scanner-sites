@@ -47,6 +47,9 @@ function environment(extra) {
             ...extra,
           }),
         );
+      // Letters need a sender; tests of the contacts themselves replace it.
+      if (name.startsWith("user:") && !objects.get(name).setting("sender"))
+        objects.get(name).sql.exec("INSERT INTO settings VALUES('sender',?)", JSON.stringify({ name: "Тест", phone: "+380501112233", telegram: "", email: "", site: "" }));
       return {
         fetch: (url, init) => objects.get(name).fetch(new Request(url, init)),
       };
@@ -224,18 +227,18 @@ test("offer drafts: Claude text when available, a template otherwise, kept acros
   const id = w.snapshot && (await (await workspaceRequest(makeReq(null, cookie), ns)).json()).leads[0].id;
 
   let snap = await (await workspaceRequest(makeReq({ action: "draft", id }, cookie), ns)).json();
-  assert.deepEqual(snap.leads[0].draft.text, "Лист від Claude");
+  assert.deepEqual(snap.leads[0].draft.text, "Лист від Claude\n\nТест, +380501112233");
   assert.equal(snap.leads[0].draft.source, "claude");
   assert.equal(facts.city, "Львів");
   assert.equal(facts.niche, "стоматологія");
   assert.equal(facts.situation, "сайт працює, але є що покращити");
-  assert.deepEqual(facts.gaps, [{ label: "Немає онлайн-запису", strong: true }]);
+  assert.deepEqual(facts.gaps, [{ label: "Немає онлайн-запису", strong: false }], "a bonus since the new rules");
 
   writerUp = false;
   snap = await (await workspaceRequest(makeReq({ action: "draft", id, revision: snap.leads[0].draft.revision }, cookie), ns)).json();
   assert.equal(snap.leads[0].draft.source, "template");
   assert.match(snap.leads[0].draft.text, /Немає онлайн-запису/);
-  assert.match(snap.leads[0].draft.text, /\[Ваше ім'я\], \[телефон\]/);
+  assert.match(snap.leads[0].draft.text, /Тест, \+380501112233$/);
 
   await post(w, { action: "run", id: c.id });
   await tick(w, c.id);
@@ -327,7 +330,7 @@ test("client report: a public snapshot without notes, signed with the sender's c
   let snap = await (await workspaceRequest(makeReq({ action: "report", id }, cookie), ns)).json();
   const token = snap.leads[0].report.token;
   assert.match(token, /^[a-f0-9]{32}$/);
-  assert.deepEqual(snap.sender, { name: "Богдан <b>", phone: "+380 50 123 45 67", email: "", telegram: "@bogdan_web", site: "" }, "bad e-mail and non-http site are dropped");
+  assert.deepEqual(snap.sender, { name: "Богдан <b>", phone: "+380 50 123 45 67", email: "", telegram: "@bogdan_web", site: "", priceWebsite: "", priceBooking: "" }, "bad e-mail and non-http site are dropped");
   const stored = await ns.getByName("admission").fetch("https://internal/report-get", { method: "POST", body: token });
   const body = await stored.json();
   assert.equal(body.speed, 41);
@@ -423,7 +426,7 @@ test("CSV export: the user's own leads, per search or all, Excel-safe and formul
   const text = new TextDecoder().decode(bytes);
   const [head, row] = text.trim().split("\r\n");
   assert.match(head, /^Назва,Ніша,Місто,Пріоритет,Оцінка,Статус/);
-  assert.match(row, /^Clinic,стоматологія,Львів,Високий,88,Звернувся,/);
+  assert.match(row, /^Clinic,стоматологія,Львів,Уточнити,\d+,Звернувся,/);
   assert.match(row, /,"'=HYPERLINK\(""http:\/\/evil""\)",/, "a formula is neutralised");
   assert.match(row, /,\+380000000000,/, "a phone stays a plain phone");
   assert.match(row, /"Дзвонив, кажуть ""передзвоніть""; \+380"/);
@@ -749,7 +752,7 @@ test("a stale tab cannot replace a saved letter or spend a generation", async ()
   assert.deepEqual([workspace.leadRow(id).draft.text, writes], ["Моя правка", 1]);
   const current = workspace.leadRow(id).draft.revision;
   assert.equal((await post(workspace, { action: "draft", id, revision: current })).status, 200);
-  assert.equal(workspace.leadRow(id).draft.text, "Letter 2");
+  assert.equal(workspace.leadRow(id).draft.text, "Letter 2\n\nТест, +380501112233");
   // Letters written by the previous release have no revision: the page names their date.
   const lead = workspace.leadRow(id);
   delete lead.draft.revision;
@@ -835,4 +838,61 @@ test("the page cannot choose the address of the report link", async () => {
   w.saveLead({ ...w.leadRow(lead.id), report: { token: "a".repeat(32), at: new Date().toISOString() } });
   const snap = await (await workspaceRequest(makeReq({ action: "draft", id: lead.id, origin: "https://evil.example" }, cookie), ns)).json();
   assert.match(snap.leads[0].draft.text, /https:\/\/scanner\.example\/r\/a{32}$/);
+});
+
+test("a letter is not written until the sender can sign it; the price goes to the letter, not to the report", async () => {
+  let asked = 0;
+  const { w, ns, cookie } = await opened(many(1), { writeOffer: async () => { asked++; return { subject: "Т", text: "Лист\n\n[Ваше ім'я], [телефон]" }; } });
+  const { leads: [{ id }] } = await w.snapshot().json();
+  const call = async (body) => workspaceRequest(makeReq(body, cookie), ns);
+  for (const sender of [{ name: "", phone: "+380501112233" }, { name: "Богдан", phone: "" }]) {
+    await call({ action: "settings", sender });
+    const refused = await call({ action: "draft", id });
+    assert.equal(refused.status, 409);
+    assert.match((await refused.json()).error, /Мої контакти/);
+  }
+  assert.equal(asked, 0);
+  await call({ action: "settings", sender: { name: "Богдан", phone: "+380501112233", priceWebsite: "від 8 000 грн" } });
+  const snap = await (await call({ action: "draft", id })).json();
+  assert.match(snap.leads[0].draft.text, /Орієнтовна вартість: від 8 000 грн\n\nБогдан, \+380501112233$/);
+  assert.ok(!JSON.stringify(w.reportBody(w.leadRow(id))).includes("8 000"));
+});
+
+test("abroad the letter is in the local language, with a translation for the sender", async () => {
+  const { offerFacts, templateOffer } = await import("../worker/workspace.js");
+  const facts = (country) => offerFacts({ name: "Dent", website: "", summary: "", kind: "no-site" }, { city: "Kraków", country });
+  assert.equal(facts("pl").language, "польська");
+  assert.equal(facts("ua").language, "українська");
+  assert.equal(facts("jp").language, "англійська");
+  assert.match(templateOffer(facts("pl")).text, /^Hello!/);
+  assert.match(templateOffer(facts("ua")).text, /^Добрий день!/);
+  const { w } = await opened(many(1), { writeOffer: async () => ({ subject: "T", text: "Dzień dobry", translation: "Добрий день" }) });
+  const { leads: [{ id }] } = await w.snapshot().json();
+  await post(w, { action: "draft", id });
+  assert.equal(w.leadRow(id).draft.translation, "Добрий день");
+});
+
+test("a verified dead site replaces an older measurement; an unconfirmed failure does not", async () => {
+  const good = { ...assessment, kind: "site", confidence: "verified", priority: "low", summary: "ok", evidence: [{ label: "Перевірка в браузері (телефон, Lighthouse) · 60/100", url: "x" }] };
+  let next = () => good;
+  const { w, again } = await opened(many(1), { assessLead: async (_b, _s, measure) => ({ checkedAt: new Date().toISOString(), contact: null, evidence: [], ...(await next(measure)) }) });
+  const service = () => w.snapshot().json().then(d => d.leads[0]);
+  next = async (measure) => { await measure("reach", async () => { throw new Error("down"); }).catch(() => null); return { kind: "unclear", confidence: "unknown", priority: "review", summary: "ще не підтверджено", incomplete: "unreadable" }; };
+  assert.equal((await service()).kind, "site");
+  w.save({ ...w.get(w.allCampaigns()[0].id), lastStarted: 0 }, null);
+  await post(w, { action: "run", id: w.allCampaigns()[0].id });
+  await tick(w, w.allCampaigns()[0].id);
+  await tick(w, w.allCampaigns()[0].id);
+  assert.equal((await service()).kind, "site", "kept");
+  next = async (measure) => { await measure("reach", async () => ({ status: 0, error: "timeout" })); return { kind: "dead", confidence: "verified", priority: "high", summary: "мертвий", evidence: [{ label: "Друга перевірка з іншого сервера · немає відповіді", url: "x" }] }; };
+  await again("run");
+  assert.equal((await service()).kind, "dead");
+});
+
+test("entries without a name and a contact are left out, N/A is stored as empty, a found site is kept", async () => {
+  const { w, id } = await opened([{ ...site, osmId: "node/1", name: "Зубы", phone: "N/A", website: "N/A" }, { ...site, osmId: "node/2", name: "Leolex Group", website: "N/A", address: "N/A" }],
+    { assessLead: async (_b, _s, _m, place) => ({ ...assessment, checkedAt: new Date().toISOString(), foundWebsite: "https://leolex.example/", summary: place.city + place.country }) });
+  const { leads } = await w.snapshot().json();
+  assert.deepEqual([leads.length, w.get(id).nameless], [1, 1]);
+  assert.deepEqual([leads[0].address, leads[0].website, leads[0].summary], ["", "https://leolex.example/", "Львівua"]);
 });

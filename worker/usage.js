@@ -8,8 +8,8 @@ const KEEP_DAYS = 90;
 // Calls per UTC day for the whole service. Every attempt that reaches a provider takes a unit.
 // "manual" is the one-off search page; "probe" is the browser check on the VPS.
 export const SEARCHES_PER_DAY = 120;
-export const BUDGETS = { manual: 500, probe: 1500, pagespeed: 1500, ai: 400 };
-export const RESOURCES = ["search", "site", "probe", "pagespeed", "ai"];
+export const BUDGETS = { manual: 500, probe: 1500, pagespeed: 1500, ai: 400, reach: 1500, websearch: 150 };
+export const RESOURCES = ["search", "site", "probe", "pagespeed", "ai", "reach", "websearch"];
 
 /**
  * Reserve -> work -> settle. Lives in the single "budget" object; every method is synchronous,

@@ -1,7 +1,7 @@
 import "./setup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-const { cleanAddress, isPublicBody, mobileUa, refreshSaved } = await import("../src/lib/lead-rules.ts");
+const { isEmptyEntry, isJunkName, isPublicSite, withoutBlanks, cleanAddress, isPublicBody, mobileUa, refreshSaved } = await import("../src/lib/lead-rules.ts");
 
 test("an address names the city once and leaves out the country", () => {
   assert.equal(cleanAddress("вул. Зелена, 5, Львів, Україна, 79007, Львів"), "вул. Зелена, 5, Львів, 79007");
@@ -38,14 +38,49 @@ test("a saved card rated on slowness alone steps down without a new check", () =
   assert.equal(fresh.summary, "Сайт працює, але є що покращити (1 пункт).");
   assert.equal(lead.priority, "high", "the original is not changed");
   assert.deepEqual(refreshSaved(fresh), fresh, "repeating changes nothing");
-  const very = { ...lead, summary: "На сайті немає: швидкості на телефоні (14/100).", gaps: [{ ...slow, label: slow.label.replace("35", "14") }] };
-  assert.equal(refreshSaved(very).priority, "high");
-  const booking = { ...lead, summary: "На сайті немає: онлайн-запису, швидкості на телефоні (35/100).", gaps: [{ label: "Немає онлайн-запису", strong: true }, slow] };
-  assert.equal(refreshSaved(booking).priority, "high");
+});
+
+test("saved cards lose claims that the new checks would not make", () => {
+  const wp = refreshSaved({ ...saved, summary: "На сайті немає: оновлень безпеки (WordPress 4.2), зворотного зв'язку.", gaps: [{ label: "WordPress 4.2 — версія без оновлень безпеки", strong: true }, { label: "Немає зворотного зв'язку: ні форми", strong: true }] });
+  assert.equal(wp.summary, "На сайті немає: зворотного зв'язку.");
+  assert.equal(wp.gaps.length, 1);
+  const only = refreshSaved({ ...saved, summary: "На сайті немає: оновлень безпеки (WordPress 4.2).", gaps: [{ label: "WordPress 4.2 — версія без оновлень безпеки", strong: true }] });
+  assert.deepEqual([only.priority, only.gaps.length], ["low", 0]);
+  assert.match(only.summary, /Явної проблеми/);
+  const dead = { ...saved, kind: "dead", summary: "Сайт компанії не відповів тричі поспіль.", evidence: [{ label: "Повторна перевірка · немає відповіді", url: "x" }] };
+  assert.deepEqual([refreshSaved(dead).kind, refreshSaved(dead).priority], ["unclear", "review"]);
+  assert.deepEqual(refreshSaved(refreshSaved(dead)), refreshSaved(dead));
+  const proven = { ...dead, evidence: [{ label: "Друга перевірка з іншого сервера · немає відповіді", url: "x" }] };
+  assert.deepEqual([refreshSaved(proven).kind, refreshSaved(proven).priority, refreshSaved(proven).score], ["dead", "high", 90]);
+  const gone = { ...dead, summary: "Домен сайту x.ua більше не існує (не продовжено) — посилання з карти веде в нікуди." };
+  assert.equal(refreshSaved(gone).kind, "dead");
+  const social = refreshSaved({ ...saved, kind: undefined, website: "N/A", confidence: "partial", summary: "Замість власного сайту — лише сторінка в соцмережі." });
+  assert.deepEqual([social.kind, social.priority, social.website, social.score <= 65], ["social", "review", "", true]);
+});
+
+test("empty values, nameless entries and street names", () => {
+  assert.deepEqual(withoutBlanks({ website: "N/A", phone: " - ", email: "none", address: "null", name: "N/A" }), { website: "", phone: "", email: "", address: "", name: "N/A" });
+  for (const name of ["Зубы", "Стоматология", "Стоматолог", "Сичеславская Набережная 27", "вул. Зелена, 5", "Приватний стоматологічний кабінет", "Адвокат"]) assert.ok(isJunkName(name), name);
+  for (const name of ["Дентис", "Набережна", "Кафе 27", "Адвокат Іваненко", "Implant Academy", "Лабораторія 5", "Стоматологія Посмішка", "Street 21 Barbershop", "Зубна Фея"]) assert.ok(!isJunkName(name), name);
+  assert.ok(isEmptyEntry({ name: "Зубы" }));
+  assert.ok(isEmptyEntry({ name: "Дентис" }));
+  assert.ok(!isEmptyEntry({ name: "Дентис", instagram: "https://instagram.com/d" }));
+  assert.ok(!isEmptyEntry({ name: "Зубы", phone: "+380671234567" }));
+});
+
+test("public sites by domain, title and signature", () => {
+  const site = (over) => ({ host: "x.ua", title: "Клініка", text: "", ...over });
+  assert.ok(isPublicSite(site({ host: "www.dniprorada.gov.ua" }), "X"));
+  assert.ok(isPublicSite(site({ host: "city.gov" }), "X"));
+  assert.ok(!isPublicSite(site({ host: "govard.com.ua" }), "X"));
+  assert.ok(isPublicSite(site({ title: "КНП Поліклініка №3" }), "X"));
+  assert.ok(!isPublicSite(site({ title: "Адвокат: захисту прав споживачів" }), "X"));
+  for (const name of ["Stadtverwaltung Köln", "Gmina Wieliczka", "Leeds City Council", "Rathaus"]) assert.ok(isPublicBody(name), name);
+  for (const name of ["Rathaus Apotheke", "Restaurant Rathauskeller", "Council Coffee", "Адвокат із захисту прав споживачів"]) assert.ok(!isPublicBody(name), name);
 });
 
 test("a saved card loses the day count that was true only on the day of the check", () => {
-  const r = refreshSaved({ ...saved, summary: "На сайті немає: продовженого домену (до 04.01.2027).", gaps: [{ label: "Домен закінчується 04.01.2027 (через 21 день) — якщо не продовжити, сайт зникне", strong: true }] });
+  const r = refreshSaved({ ...saved, summary: "На сайті немає: продовженого домену (до 04.01.2027).", gaps: [{ label: "Домен закінчується 04.01.2027 (через 21 день) — якщо не продовжити, сайт зникне", strong: true }], expiry: { what: "domain", date: "2027-01-04T00:00:00Z" } }, Date.parse("2026-12-19T10:00:00Z"));
   assert.equal(r.gaps[0].label, "Домен закінчується 04.01.2027 — якщо не продовжити, сайт зникне");
   assert.equal(r.priority, "high");
 });
@@ -53,7 +88,7 @@ test("a saved card loses the day count that was true only on the day of the chec
 test("a saved public body steps down unless the user already works on it", () => {
   const body = { ...saved, name: "Комісія адвокатури", kind: "no-site", summary: "", status: "new" };
   assert.equal(refreshSaved(body).priority, "low");
-  assert.equal(refreshSaved({ ...body, status: "contacted" }).priority, "high");
+  assert.equal(refreshSaved({ ...body, status: "contacted" }).kind, "no-site");
 });
 
 test("cards with missing fields survive", () => {

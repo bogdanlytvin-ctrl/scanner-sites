@@ -1,17 +1,18 @@
 // Rules about a lead that need no network: the score, who is not a client, how an address and dates read.
 // Shared by the checker, the workspace and the page, so a saved card follows the same rules as a new one.
-import type { LeadAssessment, LeadKind } from "./lead-assessment";
+import type { LeadAssessment } from "./lead-assessment";
+import { genericOnly } from "./merge-sources";
 
 const DAY_MS = 86_400_000;
 const known = (value?: string | null) => Boolean(value && value.trim() && value !== "N/A");
 
-// ─── Speed ───────────────────────────────────────────────
+// ─── Gaps ────────────────────────────────────────────────
 
-/** Most small sites score below 50 on a phone, so slowness alone is a reason to call only when it is extreme. */
-export const VERY_SLOW = 25;
 const SLOW = /^(Повільний на телефоні|Сайт, ймовірно, повільний)/;
 /** Listed and offered, but never a reason on its own to rank a working site higher. */
 const EXTRA = /^(Немає аналітики|Немає пікселя)/;
+/** A bonus for the pitch: many good sites live without it. */
+const BONUS = /^(Немає онлайн-запису|Немає онлайн-бронювання)/;
 
 // ─── Score ───────────────────────────────────────────────
 
@@ -30,27 +31,55 @@ function factsBonus(facts: LeadFacts): number {
     + (known(facts.openingHours) ? 1 : 0);
 }
 
-/** 0–100: how worth a call the lead is. Clear reason to sell + certainty + a way to reach them. */
-export function leadScore(a: LeadAssessment, facts: LeadFacts = {}, now = Date.now()): number {
-  const strong = (a.gaps || []).filter(g => g.strong).length;
-  const minor = (a.gaps || []).length - strong;
-  const base: Record<LeadKind, number> = {
-    "no-site": 56, social: 62, placeholder: 80, closed: 82, dead: 78, foreign: 46, unclear: 20,
-    site: a.priority === "low" && !strong ? 12 + Math.min(4, minor) * 3 : 30 + Math.min(4, strong) * 12 + Math.min(4, minor) * 3,
-  };
-  const kind = a.kind || "unclear";
-  let score = base[kind];
-  if (a.expiry) {
-    const left = (Date.parse(a.expiry.date) - now) / DAY_MS;
-    if (left <= 30) score = Math.max(score, a.expiry.what === "domain" ? 90 : 84);
+const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
+
+/** 0–100: how worth a call the lead is. The table of cases agreed on 19.12; see leadPriority for what is "high". */
+export function leadScore(a: LeadAssessment, facts: LeadFacts & { name?: string } = {}, now = Date.now()): number {
+  const verified = a.confidence === "verified";
+  const gaps = a.gaps || [];
+  const bonus = factsBonus(facts);
+  let score: number;
+  switch (a.kind || "unclear") {
+    case "public": return 0;
+    case "dead": score = a.reason === "domain_gone" ? 92 : 90; break;
+    case "closed": score = 90; break;
+    case "placeholder": score = 88; break;
+    case "lost-domain": score = 85; break;
+    case "foreign": score = 56; break;
+    // "No site" is only what the map says until a web search confirms it.
+    case "no-site": case "social": {
+      const social = a.kind === "social" ? 3 : 0;
+      score = verified ? clamp(72 + social + Math.ceil(bonus / 3), 75, 80) : clamp(48 + social + bonus, 1, 65);
+      if (isJunkName(facts.name || "")) score = Math.min(score, 50);
+      break;
+    }
+    case "site": {
+      const strong = gaps.filter(g => g.strong);
+      const minor = gaps.length - strong.length;
+      score = (gaps.length ? 22 : 12) + (a.contact ? 10 : 0) + (verified ? 3 : 0) + Math.min(4, minor) * 3
+        + strong.reduce((sum, g) => sum + (OLD_CMS.test(g.label) ? 15 : 14), 0);
+      // Nothing but speed (and the usual extras): almost every small site looks like this.
+      if (!strong.length && gaps.every(g => SLOW.test(g.label) || EXTRA.test(g.label))) score = Math.min(score, 35);
+      if (a.broken) score = Math.max(score, 72);
+      if ((facts.branches || 1) > 1) score += 4;
+      break;
+    }
+    default: score = 30;
   }
-  if ((a.gaps || []).some(g => /^Повільний на телефоні/.test(g.label) && g.strong)) score += 4;
-  score += !a.contact ? -30 : a.contact.kind === "phone" ? 10 : a.contact.kind === "email" ? 6 : 3;
-  if (a.confidence === "verified") score += 3;
-  if (kind === "no-site" || kind === "social") score += factsBonus(facts);
-  else if ((facts.branches || 1) > 1) score += 4;
-  if (/^Назви компанії на сторінці немає/.test(a.summary)) score = Math.min(score, 45);
-  return Math.max(1, Math.min(99, Math.round(score)));
+  if (a.expiry && verified) {
+    const left = (Date.parse(a.expiry.date) - now) / DAY_MS;
+    if (left <= 30) score = Math.max(score, a.expiry.what === "domain" ? Math.round(99 - clamp(left, 0, 30) / 30 * 14) : 84);
+  }
+  if (!a.contact) score -= 30;
+  if (/^Назви компанії на сторінці немає/.test(a.summary || "")) score = Math.min(score, 45);
+  return clamp(Math.round(score), 1, 99);
+}
+
+/** "High" means a verified reason, a contact and 70+ points. Anything else is at most worth a look. */
+export function leadPriority(a: LeadAssessment, score: number): LeadAssessment["priority"] {
+  if (a.kind === "public") return "low";
+  if (score >= 70 && a.confidence === "verified" && a.contact) return "high";
+  return a.priority === "high" ? "review" : a.priority;
 }
 
 // ─── Not a client ────────────────────────────────────────
@@ -66,14 +95,53 @@ const PUBLIC_NAMES = [
   new RegExp(W + "(міська|сільська|селищна|обласна|районна|верховна|городская)\\s+рада" + E + "|" + W + "рад[аи]\\s+(адвокат|суддів|нотаріус|депутат)", "iu"),
   new RegExp(W + "(головн|державн|територіальн|обласн|міськ|районн)\\p{L}*\\s+(\\p{L}+\\s+)?(управління|інспекція)" + E + "|" + W + "державн\\p{L}*\\s+(\\p{L}+\\s+)?служба" + E, "iu"),
   new RegExp(W + "управління\\s+(юстиції|поліції|освіти|охорони|соціальн|праці|державн|культури|пенсійн)", "iu"),
-  new RegExp(W + "захисту\\s+прав" + E + "|безоплатн\\p{L}*\\s+(вторинн\\p{L}*\\s+|первинн\\p{L}*\\s+)?(правов|правнич)", "iu"),
+  new RegExp(W + "(центр|служба|спілка|організація)\\p{L}*\\s+(\\p{L}+\\s+){0,2}захисту\\s+прав" + E + "|" + W + "уповноважен\\p{L}*.{0,40}прав\\s+людини|безоплатн\\p{L}*\\s+(вторинн\\p{L}*\\s+|первинн\\p{L}*\\s+)?(правов|правнич)", "iu"),
   new RegExp(W + "(громадськ\\p{L}*\\s+(організац|спілк|об.єднан)|благодійн\\p{L}*\\s+(фонд|організац))", "iu"),
   new RegExp(W + "(міськ|обласн|районн|державн|городск|областн)\\p{L}*\\s+(\\p{L}+\\s+){0,3}(поліклінік|лікарн|поликлиник|больниц|суд" + E + ")", "iu"),
+  // Poland, Germany and Austria, English-speaking countries.
+  new RegExp(W + "(urząd|gmina|starostwo|ministerstwo|samodzielny\\s+publiczny|komenda\\s+(miejska|powiatowa)|sąd\\s+(rejonowy|okręgowy))" + E, "iu"),
+  new RegExp(W + "(stadtverwaltung|gemeindeamt|gemeindeverwaltung|landratsamt|bundesamt|finanzamt|ordnungsamt|bezirksamt|amtsgericht)" + E + "|^(altes |neues )?rathaus$", "iu"),
+  new RegExp(W + "((city|county|borough|district|town|parish)\\s+council|municipality|town\\s+hall|city\\s+hall|department\\s+of)" + E, "iu"),
 ];
+
+const PUBLIC_HOST = /(^|\.)(gov|gouv|gob|govt)\.[a-z]{2}$|\.gov$|\.gc\.ca$|\.gouv\.fr$|(^|\.)bund\.de$/i;
+// «КНП "Поліклініка №1" ДМР»: the legal form right before the quoted name, as an organisation signs itself.
+const SIGNED = new RegExp(W + "(?:КНП|КП|КЗ|комунальне\\s+(?:некомерційне\\s+)?підприємство|комунальний\\s+заклад|державне\\s+підприємство)\\s*[«\"“„]\\s*([^»\"”]{3,90})", "giu");
+const stems = (text: string) => new Set((text.toLowerCase().match(/\p{L}{5,}/gu) || []).map(word => placeKey(word).slice(0, 6)));
+
+/**
+ * The site itself says it belongs to a public body: by its domain, its title or the signature in its footer.
+ * Further up the page a public body may be only mentioned (a lawyer's client), so there its name has to match.
+ */
+export function isPublicSite(page: { host: string; title: string; text: string }, name: string): boolean {
+  if (PUBLIC_HOST.test(page.host) || isPublicBody(page.title)) return true;
+  const own = stems(name);
+  return [...page.text.matchAll(SIGNED)].some(m =>
+    m.index! > page.text.length - 400 || (m.index! < 6000 && [...stems(m[1])].some(stem => own.has(stem))));
+}
 
 /** State, municipal and non-profit bodies: they buy through tenders, so a cold offer of a site is wasted. */
 export function isPublicBody(name: string, type = ""): boolean {
   return PUBLIC_TYPES.has(type) || PUBLIC_NAMES.some(re => re.test(name || ""));
+}
+
+// ─── Names that name nothing ─────────────────────────────
+
+const JUNK_WORDS = /^(зуб|зубы|зуби|лікар|врач|приватн|частн|кабінет|кабинет|юрист|адвокат|нотаріус|нотариус|автосервіс|автосервис|шиномонтаж|перукарн|парикмахер|кавярн|кофейн|стоматолог)/;
+const STREET_WORD = "(улица|ул\\.?|вулиця|вул\\.?|набережна|набережная|проспект|просп\\.?|провулок|переулок|площа|бульвар|St|Ave|Street|Avenue)";
+// The street word just before the house number ("Сичеславская Набережная 27") or first ("вул. Зелена, 5").
+const STREET_ONLY = new RegExp("^([\\p{L}\\d\\s.'’ʼ-]*(?<!\\p{L})" + STREET_WORD + "(?!\\p{L})|" + STREET_WORD + "(?!\\p{L})[\\p{L}\\s.'’ʼ-]*)[\\s,]*\\d+\\s?\\p{L}?$", "iu");
+
+/** "Стоматологія", "Зубы", "Сичеславская Набережная 27": the niche or an address instead of a company name. */
+export function isJunkName(name: string): boolean {
+  return Boolean(name) && (STREET_ONLY.test(name.trim()) || genericOnly(name, JUNK_WORDS));
+}
+
+/** Map entries nobody could be called or written to about. */
+export function isEmptyEntry(b: LeadFacts & { name: string; website?: string }): boolean {
+  if (known(b.phone) || known(b.website)) return false;
+  if (isJunkName(b.name)) return true;
+  return !/\s/.test(b.name.trim()) && ![b.email, b.instagram, b.facebook, b.telegram].some(known);
 }
 
 // ─── Contacts ────────────────────────────────────────────
@@ -93,6 +161,7 @@ const isMobileUa = (phone?: string | null) => mobileUa(phone) !== "";
 // ─── Address ─────────────────────────────────────────────
 
 const LATIN: Record<string, string> = { а: "a", б: "b", в: "v", г: "h", ґ: "g", д: "d", е: "e", є: "ie", ж: "zh", з: "z", и: "y", і: "i", ї: "i", й: "i", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r", с: "s", т: "t", у: "u", ф: "f", х: "kh", ц: "ts", ч: "ch", ш: "sh", щ: "shch", ь: "", ю: "iu", я: "ia", ё: "e", ы: "y", э: "e", ъ: "", "'": "", "’": "", "ʼ": "" };
+const OLD_CMS = /^(WordPress|Joomla|Drupal)/;
 const placeKey = (part: string) => [...part.toLowerCase().replace(/^(м|г|місто|город)\.?\s+/u, "")].map(ch => LATIN[ch] ?? ch).join("").replace(/[^a-z0-9]/g, "");
 
 /** "вул. Зелена, 5, Львів, Україна, 79007, Львів" → "вул. Зелена, 5, Львів, 79007": each part once, no country. */
@@ -115,29 +184,57 @@ export function cleanAddress(address: string): string {
 /** "(через 21 день)" was true only on the day of the check; the page counts the days itself. */
 export const withoutDayCount = (text: string) => text.replace(/\s*\(через \d+ (?:день|дні|днів)\)/g, "");
 
-type SavedLead = LeadAssessment & LeadFacts & { name: string; status?: string };
+type SavedLead = LeadAssessment & LeadFacts & { name: string; website?: string; status?: string };
+
+const FIELDS = ["website", "phone", "email", "address"] as const;
+/** Sources write "N/A", "-" or "none" for "no value": the cabinet keeps an empty string. */
+export function withoutBlanks<T extends { [K in typeof FIELDS[number]]?: string }>(record: T): T {
+  const out = { ...record };
+  for (const field of FIELDS)
+    if (out[field] != null && /^\s*(n\/?a|null|undefined|none|-)?\s*$/i.test(String(out[field]))) out[field] = "" as T[typeof field];
+  return out;
+}
+
+/** Label of the check made from the second server: a site is called dead only with it. */
+export const SECOND_CHECK = "Друга перевірка з іншого сервера";
+const SURE_DEATH = /не існує|DNS-сервери|business\.site/;
 
 /** Bring a card saved under earlier rules up to the current ones, without a new check. */
-export function refreshSaved<T extends SavedLead>(saved: T): T {
-  const lead = { ...saved };
+export function refreshSaved<T extends SavedLead>(saved: T, now = Date.now()): T {
+  const lead = withoutBlanks(saved);
   if (lead.address) lead.address = cleanAddress(lead.address);
-  if (lead.gaps) lead.gaps = lead.gaps.map(g => ({ ...g, label: withoutDayCount(g.label) }));
   if (lead.evidence) lead.evidence = lead.evidence.map(e => ({ ...e, label: withoutDayCount(e.label) }));
-  const strong = (lead.gaps || []).filter(g => g.strong);
-  const speed = Number(strong[0]?.label.match(/швидкість (\d{1,3})\/100/)?.[1] ?? 0);
-  // Rated on slowness alone. The summary proves that no other serious reason was found.
-  const onlySlow = strong.length === 1 && SLOW.test(strong[0].label) && !(speed > 0 && speed < VERY_SLOW)
-    && /^На сайті немає: швидкості[^)]*\)\.$/.test(lead.summary || "");
-  if (onlySlow) {
-    lead.gaps = lead.gaps!.map(g => ({ ...g, strong: false }));
-    lead.summary = workingSummary(lead.gaps.length);
-    lead.priority = lead.gaps.filter(g => !EXTRA.test(g.label)).length >= 3 ? "review" : "low";
-    if (typeof lead.score === "number") lead.score = leadScore({ ...lead, kind: "site" }, lead);
+  if (lead.gaps) {
+    lead.gaps = lead.gaps.map(g => ({ strong: g.strong && !BONUS.test(g.label), label: withoutDayCount(g.label) }))
+      // This version came from a bundled library, not from WordPress itself.
+      .filter(g => !/^WordPress [\d.]+ — версія без оновлень безпеки/.test(g.label));
+    if (!lead.gaps.some(g => g.strong && !SLOW.test(g.label))) lead.gaps = lead.gaps.map(g => ({ ...g, strong: false }));
+    const summary = (lead.summary || "").replace(/(, )?оновлень безпеки \(WordPress [\d.]+\)/, "").replace("немає: , ", "немає: ");
+    lead.summary = /^На сайті немає: ?\.$/.test(summary) || (/^На сайті немає: швидкості[^)]*\)\.$/.test(summary) && !lead.gaps.some(g => g.strong))
+      ? lead.gaps.length ? workingSummary(lead.gaps.length) : "Явної проблеми з перевірених ознак не виявлено." : summary;
+  }
+  if (!lead.kind) {
+    if (/^Замість власного сайту/.test(lead.summary || "")) lead.kind = "social";
+    else if (/^На карті не вказано власного сайту/.test(lead.summary || "")) lead.kind = "no-site";
+    else if (/ відкрився \(|^Сайт не відкривається|не існує/.test(lead.summary || "")) lead.kind = "dead";
+    else if (lead.gaps?.length) lead.kind = "site";
+  }
+  if (lead.kind === "dead" && !SURE_DEATH.test(lead.summary) && !lead.evidence?.some(e => e.label.startsWith(SECOND_CHECK))) {
+    lead.kind = "unclear";
+    lead.confidence = "partial";
+    lead.summary = "Сайт не відкрився під час перевірки, але з іншого сервера це ще не підтверджено.";
+    lead.suggestion = "Запустіть пошук ще раз або відкрийте сайт самі.";
   }
   if (isPublicBody(lead.name) && (lead.status || "new") === "new") {
-    lead.priority = "low";
+    lead.kind = "public";
     lead.suggestion = PUBLIC_HINT;
-    if (typeof lead.score === "number") lead.score = Math.min(lead.score, 5);
+  }
+  if (lead.kind) {
+    const score = leadScore(lead, lead, now);
+    if (lead.kind === "site" && lead.priority === "high" && !lead.gaps?.some(g => g.strong) && !lead.broken)
+      lead.priority = (lead.gaps || []).filter(g => !EXTRA.test(g.label)).length >= 3 ? "review" : "low";
+    lead.priority = leadPriority(lead, score);
+    lead.score = score;
   }
   return lead;
 }
