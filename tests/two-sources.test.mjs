@@ -36,3 +36,21 @@ test("OSM and Overture tiles are merged: shared places once, Overture-only place
   assert.match(found.source, /OpenStreetMap · 2026-11-19 \+ Overture Maps · 2026-11-18/);
   assert.match(found.note, /Overture Maps/);
 });
+
+test("a Russian map name gives way to the Ukrainian one, Latin brands stay; addresses name the city once", async t => {
+  const { discoverBusinessesAt } = await loadSearch();
+  const rows = [
+    ["n", 1, 47.8388, 35.1396, { amenity: "dentist", name: "Жемчужина", "name:uk": "Перлина", "addr:street": "Соборна, 5, Запоріжжя", "addr:city": "Запоріжжя" }],
+    ["n", 2, 47.8488, 35.1496, { amenity: "dentist", name: "Dentis Line", "name:uk": "Дентіс Лайн" }],
+  ];
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = String(input);
+    if (url.includes("overture-tiles")) return new Response(null, { status: 503 });
+    if (url.endsWith("index.json")) return Response.json({ asOf: "2026-11-19T01:48:17Z", tiles: { "47_35": 1 } });
+    return Response.json(tileOf("47_35", rows));
+  });
+  const { businesses } = await discoverBusinessesAt(47.8388, 35.1396, "стоматологія", 500, 5, false, readAsset);
+  const [a, b] = [1, 2].map(id => businesses.find(x => x.osmId === "node/" + id));
+  assert.deepEqual([a.name, a.altName, a.address], ["Перлина", "Жемчужина", "Соборна, 5, Запоріжжя"]);
+  assert.deepEqual([b.name, b.altName], ["Dentis Line", undefined]);
+});

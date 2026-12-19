@@ -16,7 +16,7 @@ export function reached(l: AnalyticsLead): number {
 
 export const KIND_NAMES: Record<string, string> = {
   "no-site": "Немає сайту", social: "Лише соцмережа", dead: "Сайт не працює", closed: "Закритий сайт Google",
-  placeholder: "Заглушка замість сайту", site: "Сайт з недоліками", unclear: "Без висновку",
+  placeholder: "Заглушка замість сайту", site: "Сайт з недоліками", foreign: "Можливо, чужий сайт", unclear: "Без висновку",
 };
 
 type Row = { key: string; label: string; leads: number; hot: number; contacted: number; replied: number; won: number; replyRate: number | null };

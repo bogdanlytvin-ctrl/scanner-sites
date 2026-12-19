@@ -33,6 +33,7 @@ const KIND_TITLE = {
   placeholder: "На адресі сайту — технічна заглушка",
   closed: "Сайт закрито",
   dead: "Сайт не відкривається",
+  foreign: "Посилання з карти веде на інший сайт",
 };
 
 const date = (iso) => {
@@ -66,6 +67,7 @@ export function renderReport(r) {
     ? `<section class="card"><h2>${esc(KIND_TITLE[r.kind] || "Що ми помітили")}</h2><p>${esc(r.summary)}</p>
       <p class="muted">${r.kind === "no-site" || r.kind === "social"
         ? "Перед тим як звернутися, більшість людей шукає компанію в Google. Власний сайт з цінами, фото, контактами й онлайн-записом приводить клієнтів, яких сторінка в соцмережі не приводить."
+        : r.kind === "foreign" ? "Якщо це вже не ваш сайт, клієнти, які натискають посилання на карті, потрапляють не до вас."
         : "Люди, які шукають вас в інтернеті, зараз бачать помилку і, найімовірніше, йдуть до конкурентів."}</p></section>` : "";
   const list = gaps.length
     ? `<section class="card"><h2>Що варто виправити</h2><ul>${gaps.map((g) => `<li class="${g.strong ? "strong" : ""}"><strong>${esc(g.label)}</strong>${why(g.label) ? `<span>${esc(why(g.label))}</span>` : ""}</li>`).join("")}</ul></section>`

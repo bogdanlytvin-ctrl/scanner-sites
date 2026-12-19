@@ -1,8 +1,10 @@
 import { SourceError, classify, retryDelay } from "../src/lib/failures.ts";
+import { isPublicBody, refreshSaved } from "../src/lib/lead-rules.ts";
 import { Budget, Ledger, SEARCHES_PER_DAY } from "./usage.js";
 
 // All user records live in a separate SQLite-backed Durable Object per private session.
-const LIMITS = { campaigns: 5, perRun: 12, draftsPerDay: 40, reportsPerDay: 60 };
+// perSearch: cards one search may collect; discover: how many companies of the area are counted.
+const LIMITS = { campaigns: 5, perRun: 12, perSearch: 120, discover: 500, draftsPerDay: 40, reportsPerDay: 60 };
 const REPORT_DAYS = 180;
 const REPORT_MAX_LENGTH = 600_000;
 const reportToken = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
@@ -122,6 +124,18 @@ export function pickQueue(businesses, seen, service) {
   }
   return picked;
 }
+/**
+ * Which companies of the area this run may check. An ordinary run collects up to 60 cards and then
+ * re-checks them in turn; "more" adds only companies not checked yet, up to LIMITS.perSearch.
+ */
+export function runPool(groups, seen, more) {
+  const checked = groups.filter((b) => seen.has(b.osmId));
+  const limit = more ? LIMITS.perSearch : LIMITS.perRun * 5;
+  const room = Math.max(0, limit - checked.length);
+  const unseen = groups.filter((b) => !seen.has(b.osmId));
+  if (more) return { pool: room ? unseen : [], size: Math.min(room, LIMITS.perRun), checked: checked.length };
+  return { pool: room >= LIMITS.perRun || !checked.length ? groups : checked, size: LIMITS.perRun, checked: checked.length };
+}
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
 // Leads checked before scores existed sort by their priority until the next check scores them.
 const legacyScore = (l) => l.score ?? { high: 70, review: 40, low: 15 }[l.priority] ?? 0;
@@ -148,9 +162,13 @@ const sha = async (value) =>
 /** Facts about a lead for the offer writer: only what the check found, nothing invented. */
 export function offerFacts(lead, campaign) {
   const site = filled(lead.website);
+  // Cards saved before kinds existed: a hot lead whose site has no listed gaps is one whose site did not open.
+  const broken = ["dead", "closed", "placeholder"].includes(lead.kind) || (!lead.kind && lead.priority === "high" && !lead.gaps?.length);
   const situation = !site
-    ? lead.contact?.kind === "social" ? "немає власного сайту, лише сторінка в соцмережі" : "немає власного сайту"
-    : lead.priority === "high" ? "сайт не працює або це лише сторінка на платформі"
+    ? lead.kind === "social" || lead.contact?.kind === "social" ? "немає власного сайту, лише сторінка в соцмережі" : "немає власного сайту"
+    : lead.kind === "social" ? "немає власного сайту, лише сторінка на платформі"
+    : lead.kind === "foreign" ? "посилання з карти, можливо, веде на чужий сайт"
+    : broken ? "сайт не працює"
     : "сайт працює, але є що покращити";
   return {
     name: lead.name,
@@ -169,9 +187,13 @@ export function offerFacts(lead, campaign) {
 export function templateOffer(f) {
   const where = f.city ? " у місті " + f.city : "";
   const lines = ["Добрий день! Я веб-розробник, переглядав компанії" + where + "."];
-  if (!f.website) {
+  if (!f.website || f.situation.startsWith("немає власного")) {
     lines.push(
       "Помітив, що в «" + f.name + "» немає власного сайту. Багато клієнтів спершу шукають у телефоні, і сайт з цінами, контактами та кнопкою «подзвонити» допомагає отримувати більше звернень.",
+    );
+  } else if (f.situation.startsWith("посилання з карти")) {
+    lines.push(
+      "Помітив, що посилання на сайт «" + f.name + "» на карті веде на " + f.website + ", але там я не знайшов ні вашої назви, ні телефону. Якщо це вже не ваш сайт, клієнти з карти потрапляють не до вас.",
     );
   } else if (f.situation.startsWith("сайт не працює")) {
     lines.push(
@@ -189,7 +211,7 @@ export function templateOffer(f) {
   lines.push("Якщо цікаво, безкоштовно покажу, як це могло б виглядати, або коротко зідзвонимося.");
   lines.push("[Ваше ім'я], [телефон]");
   return {
-    subject: f.website ? "Сайт «" + f.name + "»: що можна покращити" : "Сайт для «" + f.name + "»",
+    subject: f.website && !f.situation.startsWith("немає власного") ? "Сайт «" + f.name + "»: що можна покращити" : "Сайт для «" + f.name + "»",
     text: lines.join("\n\n"),
   };
 }
@@ -257,7 +279,7 @@ export async function workspaceRequest(request, ns) {
     if (!data || typeof data.action !== "string")
       return failure("Невідома дія.");
     if (
-      ["create", "run", "resume", "transfer", "restore", "draft", "report"].includes(data.action)
+      ["create", "run", "more", "resume", "transfer", "restore", "draft", "report"].includes(data.action)
     ) {
       const ip = await sha(request.headers.get("CF-Connecting-IP") || "local");
       const allowed = await directory().fetch("https://internal/admit", {
@@ -300,7 +322,8 @@ export async function workspaceRequest(request, ns) {
       ? "https://internal/shot?id=" + encodeURIComponent(shot.slice(0, 200))
       : exportCsv ? "https://internal/export?campaign=" + encodeURIComponent(campaign)
       : "https://internal/workspace",
-    data ? { method: "POST", body: JSON.stringify(data) } : {},
+    // The address for report links comes from the request itself, never from the page's data.
+    data ? { method: "POST", body: JSON.stringify({ ...data, origin: new URL(request.url).origin }) } : {},
   );
   const out = new Response(response.body, response);
   out.headers.set(
@@ -479,7 +502,7 @@ export class Workspace {
         return failure("Пропозиція вже готується. Повторіть пізніше.", 409);
       this.draftBusy.add(data.id);
       try {
-        return await this.draft(data.id, data.revision);
+        return await this.draft(data.id, data.revision, data.origin);
       } finally {
         this.draftBusy.delete(data.id);
       }
@@ -665,7 +688,7 @@ export class Workspace {
   leadRow(id) {
     if (typeof id !== "string") return null;
     const row = this.sql.exec("SELECT body FROM leads WHERE id=?", id).toArray()[0];
-    return row ? JSON.parse(row.body) : null;
+    return row ? refreshSaved(JSON.parse(row.body)) : null;
   }
   /**
    * One call to a limited service: reserve a unit, work, settle, write the ledger.
@@ -716,7 +739,7 @@ export class Workspace {
       throw problem;
     }
   }
-  async draft(id, seen) {
+  async draft(id, seen, origin) {
     const lead = this.leadRow(id);
     if (!lead) return failure("Компанію не знайдено.", 404);
     // The page names the letter it shows: a stale tab must not replace a text it has never seen.
@@ -753,6 +776,10 @@ export class Workspace {
       ? { subject: clean(written.subject, 120), text, source: "claude", at: iso() }
       : { ...templateOffer(facts), source: "template", at: iso() };
     if (signature) draft.text = draft.text.replace("[Ваше ім'я], [телефон]", signature);
+    if (lead.report?.token && origin && !draft.text.includes(lead.report.token)) {
+      const link = "\n\nКоротко, що саме я помітив: " + origin + "/r/" + lead.report.token;
+      draft.text = draft.text.slice(0, 3000 - link.length).trimEnd() + link;
+    }
     // The lead may have been re-checked while Claude was writing: attach the draft to the current row.
     const current = this.leadRow(id);
     if (!current) return failure("Компанію не знайдено.", 404);
@@ -764,12 +791,12 @@ export class Workspace {
   }
   snapshot() {
     const campaigns = this.allCampaigns().map(
-      ({ queue, geo, attempt, version, lastStarted, limited, later, starts, ...c }) => c,
+      ({ queue, geo, attempt, version, lastStarted, limited, later, starts, more, ...c }) => c,
     );
     const leads = this.sql
       .exec("SELECT body FROM leads")
       .toArray()
-      .map((r) => JSON.parse(r.body));
+      .map((r) => refreshSaved(JSON.parse(r.body)));
     const rank = { high: 0, review: 1, low: 2 };
     leads.sort(
       (a, b) =>
@@ -796,7 +823,8 @@ export class Workspace {
       sender: this.sender(),
     });
   }
-  queue(c) {
+  queue(c, more = false) {
+    c.more = more;
     c.version = crypto.randomUUID();
     c.phase = "queued";
     c.queue = [];
@@ -925,12 +953,13 @@ export class Workspace {
       c.phase = "done";
       c.message = "Пошук призупинено.";
       this.save(c, null);
-    } else if (data.action === "run" || data.action === "resume") {
+    } else if (data.action === "run" || data.action === "resume" || data.action === "more") {
       if (!c.paused && activePhases.includes(c.phase)) return;
       if (Date.now() - c.lastStarted < MINUTE)
         return failure("Наступний запуск доступний за хвилину.", 429);
+      if (data.action === "more" && c.paused) return failure("Пошук на паузі. Спершу відновіть його.", 409);
       c.paused = false;
-      this.queue(c);
+      this.queue(c, data.action === "more");
     } else return failure("Невідома дія.");
   }
   async schedule() {
@@ -993,7 +1022,7 @@ export class Workspace {
               c.geo.lat,
               c.geo.lng,
               c.query,
-              LIMITS.perRun * 5,
+              LIMITS.discover,
               c.radius,
               c.service === "booking",
             );
@@ -1028,7 +1057,9 @@ export class Workspace {
             return [lead.osmId, lead.triedAt || lead.checkedAt];
           }),
       );
-      const groups = groupBranches(shareBrandSites(businesses));
+      const everyone = groupBranches(shareBrandSites(businesses));
+      const groups = everyone.filter((b) => seen.has(b.osmId) || !isPublicBody(b.name, b.type));
+      c.skipped = everyone.length - groups.length;
       // Cards of branches now folded into a chain card go away unless the user already worked on them.
       for (const g of groups)
         for (const osmId of g.branchIds) {
@@ -1042,7 +1073,12 @@ export class Workspace {
             this.sql.exec("DELETE FROM shots WHERE id=?", id);
           }
         }
-      c.queue = pickQueue(groups, seen, c.service);
+      const { pool, size, checked } = runPool(groups, seen, c.more);
+      c.queue = pickQueue(pool, seen, c.service).slice(0, size);
+      // Shown in the search card: how many companies the area has and how many of them already have a card.
+      c.found = groups.length;
+      c.capped = businesses.length >= LIMITS.discover;
+      c.known = checked + c.queue.filter((b) => !seen.has(b.osmId)).length;
       c.checked = 0;
       c.total = c.queue.length;
       c.attempt = 0;
@@ -1050,7 +1086,9 @@ export class Workspace {
         this.finish(
           c,
           "done",
-          "У вибраному радіусі джерело не повернуло збігів.",
+          c.more && groups.length
+            ? checked >= LIMITS.perSearch ? "Зібрано найбільшу кількість карток для одного пошуку: " + LIMITS.perSearch + "." : "Усі знайдені компанії вже перевірено."
+            : "У вибраному радіусі джерело не повернуло збігів.",
         );
         return;
       }
@@ -1138,7 +1176,7 @@ export class Workspace {
     const old = this.sql
       .exec("SELECT body FROM leads WHERE id=?", id)
       .toArray()[0];
-    const previous = old ? JSON.parse(old.body) : {};
+    const previous = old ? refreshSaved(JSON.parse(old.body)) : {};
     const { screenshot, incomplete, retryAfterMs, ...result } = assessment;
     if (incomplete === "busy") problem ||= new SourceError("Сайт тимчасово не відповідає", { kind: "temporary", source: "site", retryAfterMs });
     // A check cut short must not replace a complete earlier one of the same site; it is only noted for the rotation.

@@ -130,11 +130,13 @@ test("a site that fails twice (no answer / 5xx) is a verified high lead", async 
   const dead = await assessLead(clinic, "website");
   assert.equal(dead.priority, "high");
   assert.equal(dead.confidence, "verified");
-  assert.match(dead.summary, /двічі не відкрився/);
+  assert.equal(dead.summary, "Сайт компанії не відповів двічі поспіль.");
   assert.equal(calls.length, 3); // two reads + one http:// check for a broken certificate
   t.mock.restoreAll();
   serve(t, () => new Response("bad gateway", { status: 522, headers: { "content-type": "text/html" } }));
-  assert.equal((await assessLead(clinic, "booking")).priority, "high");
+  const bad = await assessLead(clinic, "booking");
+  assert.equal(bad.priority, "high");
+  assert.equal(bad.summary, "Сайт компанії двічі не відкрився (HTTP 522).", "the same status is named once");
 });
 
 test("one failure followed by a working page, 503 walls and our own guard are not 'dead'", async t => {
@@ -322,8 +324,9 @@ test("PageSpeed: a slow mobile score becomes a gap with a report link; without a
     return page(html(contactable + '<footer>© ' + new Date().getFullYear() + '</footer>'));
   });
   const slow = await assessLead(clinic, "website", { pageSpeedKey: "K" });
-  assert.match(gapsOf(slow).join(" | "), /!Повільний на телефоні: швидкість 34\/100 \(основний вміст за 9,1 с\)/);
-  assert.equal(slow.priority, "high");
+  assert.match(gapsOf(slow).join(" | "), /^Повільний на телефоні: швидкість 34\/100 \(основний вміст за 9,1 с\)/);
+  assert.equal(slow.priority, "low", "a working site that is only slow is not a hot lead");
+  assert.ok(slow.score < 45, "score " + slow.score);
   assert.ok(slow.evidence.some(e => e.url.startsWith("https://pagespeed.web.dev/analysis?url=")));
   calls.length = 0;
   await assessLead(clinic, "website");
@@ -378,7 +381,7 @@ test("real-browser probe: its score and phone screenshot are used; Google is not
   const shot = "data:image/jpeg;base64,/9j/AAAA";
   const r = await assessLead(clinic, "website", { pageSpeedKey: "K", probe: async url => (assert.equal(url, clinic.website), { score: 38, lcp: "28,1\u00a0с", screenshot: shot }) });
   assert.equal(r.screenshot, shot);
-  assert.match(gapsOf(r).join(" | "), /!Повільний на телефоні: швидкість 38\/100 \(основний вміст за 28,1 с\)/);
+  assert.match(gapsOf(r).join(" | "), /Повільний на телефоні: швидкість 38\/100 \(основний вміст за 28,1 с\)/);
   assert.ok(r.evidence.some(e => /^Перевірка в браузері \(телефон, Lighthouse\) · 38\/100/.test(e.label)));
   assert.ok(!calls.includes("www.googleapis.com"));
   const broken = await assessLead(clinic, "website", { probe: async () => { throw new Error("down"); } });
@@ -516,12 +519,12 @@ test("a domain that expires within a month is a hot lead with the date; within t
   serve(t, okSite);
   const soon = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(12) });
   assert.equal(soon.priority, "high");
-  assert.match(gapsOf(soon)[0], /^!Домен закінчується \d\d\.\d\d\.2026 \(через 12 днів\)/);
+  assert.match(gapsOf(soon)[0], /^!Домен закінчується \d\d\.\d\d\.2026 — якщо/);
   assert.equal(soon.expiry.what, "domain");
   assert.ok(soon.score >= 90, "score " + soon.score);
   assert.ok(soon.evidence.some(e => /Домен оплачено до/.test(e.label)));
   const later = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(45) });
-  assert.match(gapsOf(later)[0], /^Домен закінчується .* \(через 45 днів\)/);
+  assert.match(gapsOf(later)[0], /^Домен закінчується \d\d\.\d\d\.2027 — якщо/);
   assert.notEqual(later.priority, "high");
   const far = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(300) });
   assert.equal(far.expiry, undefined);
@@ -538,7 +541,7 @@ test("SSL expiry: auto-renewing issuers only when renewal is clearly broken (≤
   const le20 = await assessLead(clinic, "website", { now: NOW, probe: probe({ validTo: inDays(20), issuer: "Let's Encrypt" }) });
   assert.ok(!gapsOf(le20).some(g => /SSL/.test(g)));
   const le5 = await assessLead(clinic, "website", { now: NOW, probe: probe({ validTo: inDays(5), issuer: "Let's Encrypt" }) });
-  assert.match(gapsOf(le5)[0], /^!SSL-сертифікат закінчується .* \(через 5 днів\)/);
+  assert.match(gapsOf(le5)[0], /^!SSL-сертифікат закінчується 27\.11\.2026 — далі/);
   assert.equal(le5.expiry.what, "ssl");
   const paid15 = await assessLead(clinic, "website", { now: NOW, probe: probe({ validTo: inDays(15), issuer: "DigiCert Inc" }) });
   assert.match(gapsOf(paid15)[0], /^!SSL-сертифікат закінчується/);
@@ -621,4 +624,65 @@ test("Yandex.Metrica is named as a blocked Russian service", async t => {
   const gaps = gapsOf(await assessLead(clinic, "website")).join(" | ");
   assert.match(gaps, /Яндекс\.Метрика — російський сервіс/);
   assert.doesNotMatch(gaps, /Немає аналітики/);
+});
+
+// ---- rules from the 19.12 field test ----
+test("speed: below 25 is a reason on its own; below 50 only together with another serious gap", async t => {
+  serve(t, okSite);
+  const at = score => assessLead(clinic, "website", { probe: async () => ({ score }) });
+  assert.equal((await at(24)).priority, "high");
+  for (const score of [25, 35, 49]) {
+    const r = await at(score);
+    assert.notEqual(r.priority, "high", "score " + score);
+    assert.match(r.summary, /^Сайт працює, але є що покращити/);
+  }
+  const both = await assessLead(clinic, "website", { now: NOW, probe: async () => ({ score: 35 }), domainInfo: async () => inDays(10) });
+  assert.equal(both.priority, "high");
+  assert.match(both.summary, /домену.*швидкості на телефоні \(35\/100\)/);
+});
+
+test("a silent site with a live domain is reported by the real number of tries", async t => {
+  t.mock.method(globalThis, "fetch", async input => {
+    if (new URL(input).hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] });
+    throw new TypeError("fetch failed");
+  });
+  assert.equal((await assessLead(clinic, "website")).summary, "Сайт компанії не відповів тричі поспіль.");
+});
+
+const blog = '<html><head><title>Блог про здоров’я зубів</title>' + MODERN.replace(/Стоматологічна клініка Волошка/, "Блог") + '</head><body><h1>Як чистити зуби</h1><p>' + "Поради щодо догляду за зубами та яснами для всієї родини. ".repeat(12) + '</p>';
+test("a site with neither the name nor the phone of the company may belong to someone else: worth a look, never hot", async t => {
+  serve(t, () => page(blog + "</body></html>"));
+  const r = await assessLead(clinic, "website");
+  assert.equal(r.kind, "foreign");
+  assert.equal(r.priority, "review");
+  assert.match(r.summary, /^Можливо, сайт із карти вже не їхній/);
+  assert.ok(r.score > 50 && r.score < 70, "score " + r.score);
+});
+
+test("any trace of the company keeps the plain «check the site» verdict", async t => {
+  for (const trace of ["Автор: команда Волошки", "Дзвоніть: 050 123-45-67"]) {
+    serve(t, () => page(blog + "<p>" + trace + "</p></body></html>"));
+    assert.notEqual((await assessLead(clinic, "website")).kind, "foreign", trace);
+    t.mock.restoreAll();
+  }
+  serve(t, () => page(blog + "</body></html>"));
+  // Without a phone, or with nothing but generic words in the name, absence proves nothing.
+  assert.notEqual((await assessLead({ ...clinic, phone: "" }, "website")).kind, "foreign");
+  assert.notEqual((await assessLead({ ...clinic, name: "Стоматологія" }, "website")).kind, "foreign");
+});
+
+test("a company is matched by either spelling of its name", async t => {
+  serve(t, () => page(html(contactable, "Ромашка")));
+  const r = await assessLead({ ...clinic, name: "Інша Назва", altName: "Ромашка", phone: "" }, "website");
+  assert.equal(r.kind, "site");
+});
+
+test("companies without a site are told apart by what is known about them", async t => {
+  serve(t, () => { throw new TypeError("no network"); });
+  const base = { ...clinic, website: "https://instagram.com/voloshka", phone: "+380322000000" };
+  const plain = await assessLead(base, "website");
+  const mobile = await assessLead({ ...base, phone: "+380671234567" }, "website");
+  const rich = await assessLead({ ...base, phone: "+380671234567", branches: 3, address: "вул. Зелена, 5", openingHours: "Mo-Fr", sources: ["osm", "overture"] }, "website");
+  assert.ok(plain.score < mobile.score && mobile.score < rich.score, [plain.score, mobile.score, rich.score].join(" < "));
+  assert.ok(rich.score < 91, "below a dead site with a phone");
 });

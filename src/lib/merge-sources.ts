@@ -3,7 +3,7 @@
 // Overture fills the gaps it knows (phone, website, socials) and adds the places OSM lacks.
 
 export type Place = {
-  osmId: string; name: string; phone: string; website: string; address: string; email: string;
+  osmId: string; name: string; altName?: string; phone: string; website: string; address: string; email: string;
   facebook: string; instagram: string; telegram: string; socialOnly: boolean; lat: number; lng: number;
   sources?: string[];
 };
@@ -81,7 +81,7 @@ function metres(a: Place, b: Place): number {
 export function samePlace(a: Place, b: Place): boolean {
   const d = metres(a, b);
   if (d > 600) return false;
-  const name = similarNames(a.name, b.name);
+  const name = [a.name, a.altName].some(x => x && [b.name, b.altName].some(y => y && similarNames(x, y)));
   const phone = digits(a.phone).length === 9 && digits(a.phone) === digits(b.phone);
   const site = siteHost(a.website) !== "" && siteHost(a.website) === siteHost(b.website);
   // Long distinctive names are safe a little further apart (map pins from Facebook pages drift).

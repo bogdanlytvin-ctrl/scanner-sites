@@ -1,6 +1,7 @@
 // OpenStreetMap data via Overpass, with Photon city lookup and Nominatim
 // as a fallback for explicit city searches.
 
+import { cleanAddress } from "./lead-rules";
 import { mergeSources } from "./merge-sources";
 import { SourceError, combineFailures, httpFailure } from "./failures";
 
@@ -18,6 +19,8 @@ export function validCoordinates(lat: unknown, lng: unknown): boolean {
 export interface OSMResult {
   osmId: string;
   name: string;
+  /** The spelling on the map when `name` is its Ukrainian variant. */
+  altName?: string;
   phone: string;
   website: string;
   address: string;
@@ -1560,8 +1563,11 @@ function parseOverpassResults(elements: any[]): OSMResult[] {
   const atLocation = new Map<string, OSMResult>();
 
   for (const el of elements) {
-    const name = typeof el?.tags?.name === "string" ? el.tags.name.trim() : "";
-    if (!name) continue;
+    const mapName = typeof el?.tags?.name === "string" ? el.tags.name.trim() : "";
+    if (!mapName) continue;
+    // A Russian spelling gives way to the Ukrainian one; Latin brand names stay as they are.
+    const ukName = typeof el.tags["name:uk"] === "string" && /[а-яёіїєґ]/i.test(mapName) ? el.tags["name:uk"].trim() : "";
+    const name = ukName || mapName;
 
     // Coordinates: nodes have lat/lon directly, ways have center
     const lat = el.lat ?? el.center?.lat;
@@ -1581,6 +1587,7 @@ function parseOverpassResults(elements: any[]): OSMResult[] {
     const lead: OSMResult = {
       osmId,
       name,
+      ...(name !== mapName && { altName: mapName }),
       phone: extractPhone(el.tags),
       website: contacts.website,
       address: buildAddress(el.tags),
@@ -1711,5 +1718,5 @@ function buildAddress(tags: Record<string, string> | undefined): string {
   const postcode = tags["addr:postcode"];
   if (postcode) parts.push(postcode);
 
-  return parts.length > 0 ? parts.join(", ") : "N/A";
+  return parts.length > 0 ? cleanAddress(parts.join(", ")) : "N/A";
 }

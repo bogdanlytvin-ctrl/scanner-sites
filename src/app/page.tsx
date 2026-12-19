@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Activity, ArrowUpRight, CalendarClock, Check, ChevronDown, BarChart3, CircleHelp, ClipboardList, Copy, Download, FileText, Mail, PenLine, UserRound, ExternalLink, KeyRound, ListFilter, LoaderCircle, MapPin, Pause, Play, Plus, Radar, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { Activity, ArrowUpRight, CalendarClock, Check, ChevronDown, BarChart3, CircleHelp, ClipboardList, Copy, Download, FileText, Mail, MessageCircle, PenLine, Phone, Send, UserRound, ExternalLink, KeyRound, ListFilter, LoaderCircle, MapPin, Pause, Play, Plus, Radar, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { COUNTRIES, citiesForCountry, nicheChipsForCountry } from "@/lib/countries";
 import { salesAnalytics } from "@/lib/analytics";
+import { mobileUa, plural } from "@/lib/lead-rules";
 import "./workspace.css";
 
 const services = { website: "Сайт для бізнесу", booking: "Онлайн-запис" };
@@ -21,7 +22,7 @@ type Confidence = keyof typeof confidenceNames;
 type Status = keyof typeof statuses;
 type Campaign = {
   id: string; city: string; country: string; query: string; radius: number; service: Service; cadence: Cadence;
-  paused: boolean; phase: Phase; updatedAt: string; nextAt: string | null; checked: number; total: number; message: string; source?: string; sourceNote?: string; sourceDate?: string | null;
+  paused: boolean; phase: Phase; updatedAt: string; nextAt: string | null; checked: number; total: number; found?: number; known?: number; capped?: boolean; skipped?: number; message: string; source?: string; sourceNote?: string; sourceDate?: string | null;
 };
 type Lead = {
   id: string; campaignId: string; name: string; website: string; phone: string; email: string; address: string;
@@ -36,7 +37,7 @@ type Lead = {
   kind?: string; statusAt?: string; history?: { status: string; at: string }[];
 };
 type Sender = { name: string; phone: string; email: string; telegram: string; site: string };
-type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage };
+type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; perSearch?: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage };
 type UsageRow = { resource: string; calls: number; failed: number; refused: number; denied: number; ms: number; input: number; output: number; cost?: number };
 type Usage = {
   days: number; resources: UsageRow[]; today: { drafts: number; reports: number };
@@ -100,10 +101,11 @@ function SearchForm({ onCreate, busy }: { onCreate: (form: Action) => void; busy
   </form>;
 }
 
-function CampaignItem({ item, busy, selected, select, act, setCadence }: { item: Campaign; busy: boolean; selected: boolean; select: () => void; act: (action: string) => void; setCadence: (cadence: Cadence) => void }) {
+function CampaignItem({ item, perRun, perSearch, busy, selected, select, act, setCadence }: { item: Campaign; perRun: number; perSearch: number; busy: boolean; selected: boolean; select: () => void; act: (action: string) => void; setCadence: (cadence: Cadence) => void }) {
   const running = [...activePhases, "retry"].includes(item.phase) && !item.paused;
   const nextLabel = item.phase === "retry" ? "Повтор після збою" : activePhases.includes(item.phase) ? "Наступний етап перевірки" : "Наступний пошук";
   const [confirm, setConfirm] = useState(false);
+  const left = item.found === undefined ? null : Math.max(0, Math.min(item.found, perSearch) - (item.known ?? 0));
   return <article className={'lf-campaign' + (selected ? ' selected' : '')}>
     <button className="lf-campaign-select" aria-pressed={selected} onClick={select}>
       <strong>{item.query}</strong><span><MapPin size={14} /> {item.city} · {item.radius} км</span>
@@ -113,6 +115,7 @@ function CampaignItem({ item, busy, selected, select, act, setCadence }: { item:
       <div>{services[item.service]}</div>
       {item.message && <p>{item.message}</p>}
       {item.total > 0 && <p>Перевірено {item.checked} із {item.total}</p>}
+      {!!item.found && !running && <p>В окрузі знайдено {item.capped ? "щонайменше " : ""}{plural(item.found, "компанію", "компанії", "компаній")}, із них у кабінеті {item.known ?? 0}{item.skipped ? ` · держустанов пропущено: ${item.skipped}` : ""}</p>}
       {item.nextAt && !item.paused && <p>{nextLabel} · {dateLabel(item.nextAt)}</p>}
       {item.source && <details className="lf-source"><summary>Джерело списку <ChevronDown size={13}/></summary>
         <p><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">{item.source}</a></p>
@@ -122,6 +125,7 @@ function CampaignItem({ item, busy, selected, select, act, setCadence }: { item:
       </details>}
       <div className="lf-tools">
         <button className="lf-btn lf-small" disabled={busy || running || item.paused} onClick={() => act("run")}><Play /> Запустити</button>
+        {left !== 0 && !running && !item.paused && <button className="lf-btn lf-small" disabled={busy} title="Перевірити наступні компанії, яких ще немає в кабінеті" onClick={() => act("more")}><Plus /> Ще {left === null ? perRun : Math.min(perRun, left)}</button>}
         {item.cadence !== "manual" && <button className="lf-btn lf-small" disabled={busy} onClick={() => act(item.paused ? "resume" : "pause")}>{item.paused ? <Play /> : <Pause />}{item.paused ? "Відновити" : "Пауза"}</button>}
         <button className="lf-icon-btn" aria-label={'Видалити пошук ' + item.query} title="Видалити пошук" disabled={busy} onClick={() => setConfirm(v => !v)}><Trash2 size={15}/></button>
       </div>
@@ -137,7 +141,8 @@ function expiryLabel(e: NonNullable<Lead["expiry"]>) {
   const days = Math.floor((Date.parse(e.date) - Date.now()) / 86_400_000);
   const what = e.what === "domain" ? "Домен" : "SSL-сертифікат";
   const date = new Date(e.date).toLocaleDateString("uk-UA", { day: "2-digit", month: "2-digit", year: "numeric" });
-  return days < 0 ? "⏳ " + what + " закінчився " + date : "⏳ " + what + " закінчується " + date + " (через " + days + " дн.)";
+  return days < 0 ? "⏳ " + what + " закінчився " + date
+    : "⏳ " + what + " закінчується " + date + (days ? " (через " + plural(days, "день", "дні", "днів") + ")" : " (лишилося менше доби)");
 }
 
 const percent = (v: number | null) => (v === null ? "—" : v + "%");
@@ -246,8 +251,11 @@ function ReportBox({ lead, busy, act }: { lead: Lead; busy: boolean; act: (actio
   </div>;
 }
 
+/** What the letter ends with until the sender fills in the contacts. */
+const SIGNATURE = "[Ваше ім'я], [телефон]";
+
 /** Offer letter: drafted on request, edited and sent by a person (never sent automatically). */
-function DraftBox({ lead, busy, drafting, write, save }: { lead: Lead; busy: boolean; drafting: boolean; write: () => void; save: (text: string, revision: string) => Promise<boolean> }) {
+function DraftBox({ lead, sender, busy, drafting, write, save }: { lead: Lead; sender?: Sender | null; busy: boolean; drafting: boolean; write: () => void; save: (text: string, revision: string) => Promise<boolean> }) {
   const [edit, setEdit] = useState<{ text: string; revision: string } | null>(null);
   const [copied, setCopied] = useState(false);
   if (drafting) return <div className="lf-draft"><p className="lf-draft-wait"><LoaderCircle className="animate-spin" size={15}/> Claude пише лист… це 5–30 секунд.</p></div>;
@@ -256,6 +264,11 @@ function DraftBox({ lead, busy, drafting, write, save }: { lead: Lead; busy: boo
   const revision = lead.draft.revision ?? lead.draft.at;
   const text = edit?.text ?? lead.draft.text;
   const changeText = (value: string) => setEdit({ text: value, revision: edit?.revision ?? revision });
+  const unsigned = text.includes(SIGNATURE);
+  const signature = sender ? [sender.name, sender.phone || sender.telegram || sender.email].filter(Boolean).join(", ") : "";
+  // A report link stops working once the report is replaced or removed, while the letter may still carry it.
+  const oldLink = text.match(/https?:\/\/\S+\/r\/([a-f0-9]{32})/);
+  const deadLink = oldLink && oldLink[1] !== lead.report?.token ? oldLink[0] : "";
   const copy = async () => {
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 2000); } catch { /* clipboard blocked: the text stays selectable */ }
   };
@@ -263,11 +276,14 @@ function DraftBox({ lead, busy, drafting, write, save }: { lead: Lead; busy: boo
     <summary>Лист-пропозиція{lead.draft.source === "template" ? " (шаблон)" : ""} <ChevronDown size={15}/></summary>
     {lead.draft.subject && <p className="lf-draft-subject"><strong>Тема:</strong> {lead.draft.subject}</p>}
     <label><span className="sr-only">Текст пропозиції для {lead.name}</span><textarea value={text} disabled={busy} maxLength={3000} rows={9} onChange={e => changeText(e.target.value)} /></label>
-    <p className="lf-draft-hint">Перечитайте, підставте своє ім'я й телефон і надішліть самі.{lead.draft.source === "template" ? " Claude зараз недоступний, тому це шаблон." : ""}</p>
+    <p className="lf-draft-hint">{unsigned && !signature ? "Заповніть «Мої контакти для звітів» — підпис підставлятиметься сам. " : ""}{unsigned ? "Перечитайте, підставте своє ім'я й телефон і надішліть самі." : "Перечитайте й надішліть самі."}{lead.draft.source === "template" ? " Claude зараз недоступний, тому це шаблон." : ""}</p>
+    {deadLink && <p className="lf-draft-hint" role="alert"><strong>Посилання на звіт у листі вже не працює.</strong> {lead.report ? "Оновіть його кнопкою нижче." : "Приберіть його з тексту або створіть звіт знову."}</p>}
     <div className="lf-tools">
+      {deadLink && lead.report && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.replaceAll(deadLink, reportUrl(lead)))}><RefreshCw /> Оновити посилання на звіт</button>}
       <button className="lf-btn lf-small" onClick={() => void copy()}>{copied ? <Check /> : <Copy />}{copied ? "Скопійовано" : "Копіювати"}</button>
       {email && <a className="lf-btn lf-small" href={"mailto:" + encodeURIComponent(email) + "?subject=" + encodeURIComponent(lead.draft.subject || "") + "&body=" + encodeURIComponent(text)}><Mail /> Відкрити в пошті</a>}
-      {lead.report && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.trimEnd() + "\n\nКороткий аудит вашого сайту: " + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
+      {unsigned && signature && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.replace(SIGNATURE, signature))}><UserRound /> Підставити мій підпис</button>}
+      {lead.report && !deadLink && !text.includes(reportUrl(lead)) && <button className="lf-btn lf-small" disabled={busy} onClick={() => changeText(text.trimEnd() + "\n\nКоротко, що саме я помітив: " + reportUrl(lead))}><FileText /> Додати посилання на звіт</button>}
       {edit && <button className="lf-btn lf-small" disabled={busy || !text.trim() || text.length > 3000} onClick={async () => { if (await save(edit.text, edit.revision)) setEdit(null); }}>Зберегти чернетку</button>}
       {edit && <button className="lf-btn lf-small" disabled={busy} onClick={() => setEdit(null)}>Скасувати правки</button>}
       <button className="lf-btn lf-small" disabled={busy || !!edit} onClick={write}><RefreshCw /> Написати інакше</button>
@@ -275,8 +291,8 @@ function DraftBox({ lead, busy, drafting, write, save }: { lead: Lead; busy: boo
   </details>;
 }
 
-function LeadCard({ lead, campaign, busy, drafting, saveStatus, saveNote, saveDraft, write, reportAct }: {
-  lead: Lead; campaign?: Campaign; busy: boolean; drafting: boolean;
+function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote, saveDraft, write, reportAct }: {
+  lead: Lead; sender?: Sender | null; campaign?: Campaign; busy: boolean; drafting: boolean;
   saveStatus: (status: Status) => void;
   saveNote: (notes: string, previous: string) => Promise<boolean>;
   saveDraft: (text: string, revision: string) => Promise<boolean>;
@@ -289,8 +305,11 @@ function LeadCard({ lead, campaign, busy, drafting, saveStatus, saveNote, saveDr
   const rawSite = known(lead.website);
   const website = publicLink(rawSite) || (/^[\da-z.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(rawSite) ? publicLink("https://" + rawSite) : undefined);
   const source = publicLink(lead.contact?.source);
-  const osm = /^(node|way|relation)\/\d+$/.test(lead.osmId) ? "https://www.openstreetmap.org/" + lead.osmId
-    : publicLink(lead.evidence.find(e => e.label.startsWith("Місце на карті"))?.url);
+  const osm = /^(node|way|relation)\/\d+$/.test(lead.osmId) ? "https://www.openstreetmap.org/" + lead.osmId : undefined;
+  const lookup = lookupLinks(lead, campaign?.city);
+  // Overture has no page for a company, only a point: Google Maps shows the company itself.
+  const isPin = (url?: string) => Boolean(url?.startsWith("https://www.openstreetmap.org/?mlat="));
+  const mobile = mobileUa(lead.contact?.kind === "phone" ? lead.contact.value : "") || mobileUa(lead.phone);
   return <article className="lf-lead">
     <div className="lf-lead-head"><span className={'lf-priority ' + lead.priority}>{priorities[lead.priority]}</span>
       {typeof lead.score === "number" && <span className={"lf-score " + (lead.score >= 75 ? "hot" : lead.score >= 50 ? "warm" : "cold")} title="Наскільки перспективний лід: причина звернутися, впевненість перевірки й наявність контакту">{lead.score}<small>/100</small></span>}
@@ -306,23 +325,29 @@ function LeadCard({ lead, campaign, busy, drafting, saveStatus, saveNote, saveDr
       <a href={src} target="_blank" rel="noreferrer"><img src={src} loading="lazy" alt={"Знімок сайту " + lead.name + " на телефоні"} /></a>
       <p>Знімок з перевірки в браузері — можна показати клієнту.</p>
     </details>; })()}
-    {!lead.contact && (() => { const links = lookupLinks(lead, campaign?.city); return <div className="lf-lookup" aria-label="Знайти контакт компанії">
-      <a className="lf-btn lf-small" href={links.google} target="_blank" rel="noreferrer"><Search /> Знайти телефон у Google</a>
-      <a className="lf-btn lf-small" href={links.maps} target="_blank" rel="noreferrer"><MapPin /> Google Карти</a>
-    </div>; })()}
+    {!lead.contact && <div className="lf-lookup" aria-label="Знайти контакт компанії">
+      <a className="lf-btn lf-small" href={lookup.google} target="_blank" rel="noreferrer"><Search /> Знайти телефон у Google</a>
+      <a className="lf-btn lf-small" href={lookup.maps} target="_blank" rel="noreferrer"><MapPin /> Google Карти</a>
+    </div>}
+    {mobile && <div className="lf-lookup" aria-label={"Написати компанії на " + mobile}>
+      <a className="lf-btn lf-small" href={"viber://chat?number=" + encodeURIComponent(mobile)} title="Відкриється Viber на цьому пристрої"><MessageCircle /> Viber</a>
+      <a className="lf-btn lf-small" href={"https://t.me/" + mobile} target="_blank" rel="noreferrer" title="Спрацює, якщо компанія є в Telegram і дозволяє знаходити себе за номером"><Send /> Telegram</a>
+      <a className="lf-btn lf-small" href={"tel:" + mobile}><Phone /> {mobile}</a>
+    </div>}
     {lead.suggestion && <p className="lf-suggestion"><strong>{lead.priority === "high" ? "Що запропонувати" : "Наступна дія"}</strong> {lead.suggestion}</p>}
     <ReportBox lead={lead} busy={busy} act={reportAct}/>
-    <DraftBox lead={lead} busy={busy} drafting={drafting} write={write} save={saveDraft}/>
+    <DraftBox lead={lead} sender={sender} busy={busy} drafting={drafting} write={write} save={saveDraft}/>
     <details><summary>Докази й контакти <ChevronDown size={15} /></summary>
       <div className="lf-proof"><strong>{confidenceNames[lead.confidence]}</strong>
-        {lead.evidence.map((item, i) => <div key={i}>{publicLink(item.url) ? <a href={publicLink(item.url)} target="_blank" rel="noreferrer">{item.label} <ExternalLink size={13}/></a> : item.label}</div>)}
+        {lead.evidence.map((item, i) => <div key={i}>{publicLink(item.url) ? <a href={isPin(item.url) ? lookup.maps : publicLink(item.url)} target="_blank" rel="noreferrer">{item.label} <ExternalLink size={13}/></a> : item.label}</div>)}
         {!lead.evidence.length && <div>Підтверджених спостережень поки немає.</div>}
         {website && <div><a href={website} target="_blank" rel="noreferrer">Сайт компанії <ExternalLink size={13} /></a></div>}
-        {osm && <div><a href={osm} target="_blank" rel="noreferrer">Картка на мапі <ExternalLink size={13}/></a></div>}
+        {osm && <div><a href={osm} target="_blank" rel="noreferrer">Картка в OpenStreetMap <ExternalLink size={13}/></a></div>}
+        <div><a href={lookup.maps} target="_blank" rel="noreferrer">Знайти в Google Картах <ExternalLink size={13}/></a></div>
         {!!lead.branchAddresses?.length && <div>Інші точки мережі · {lead.branchAddresses.join("; ")}</div>}
         {known(lead.phone) && <div>Телефон · {lead.phone}</div>}
         {known(lead.email) && <div>Пошта · {lead.email}</div>}
-        {lead.contact && <div>Контакт для звернення · {lead.contact.kind === "social" && publicLink(lead.contact.value) ? <a href={publicLink(lead.contact.value)} target="_blank" rel="noreferrer">написати в соцмережі ({new URL(lead.contact.value).hostname.replace(/^www\./, "")}) <ExternalLink size={13}/></a> : lead.contact.value} {source && <a href={source} target="_blank" rel="noreferrer">Джерело <ExternalLink size={13}/></a>}</div>}
+        {lead.contact && <div>Контакт для звернення · {lead.contact.kind === "social" && publicLink(lead.contact.value) ? <a href={publicLink(lead.contact.value)} target="_blank" rel="noreferrer">написати в соцмережі ({new URL(lead.contact.value).hostname.replace(/^www\./, "")}) <ExternalLink size={13}/></a> : lead.contact.value} {source && !isPin(source) && <a href={source} target="_blank" rel="noreferrer">Джерело <ExternalLink size={13}/></a>}</div>}
         {!lead.contact && !known(lead.phone) && !known(lead.email) && <div>Публічний контакт поки не підтверджено.</div>}
       </div>
     </details>
@@ -452,19 +477,19 @@ export default function Home() {
           {formVisible && <SearchForm onCreate={form => void mutate({ action: "create", ...form })} busy={mutating || !data}/>}
           {campaigns.length > 0 && <div className="lf-campaigns">
             <button className={'lf-all ' + (!selected ? "selected" : "")} onClick={() => setSelected("")} aria-pressed={!selected}>Усі пошуки <span>{campaigns.length}</span></button>
-            {campaigns.map(c => <CampaignItem key={c.id} item={c} selected={selected === c.id} select={() => setSelected(c.id)} busy={mutating} act={action => void mutate({ action, id: c.id })} setCadence={cadence => void mutate({ action: "cadence", id: c.id, cadence })} />)}
+            {campaigns.map(c => <CampaignItem key={c.id} item={c} perRun={data?.limits.perRun ?? 12} perSearch={data?.limits.perSearch ?? 120} selected={selected === c.id} select={() => setSelected(c.id)} busy={mutating} act={action => void mutate({ action, id: c.id })} setCadence={cadence => void mutate({ action: "cadence", id: c.id, cadence })} />)}
           </div>}
         </section>{data && <SenderPanel key={workspaceVersion} sender={data.sender} busy={mutating} save={(sender, changed) => mutate({ action: "settings", sender, changed })}/>}{data && <AccessPanel busy={mutating} transfer={transfer} restore={code => mutate({ action: "restore", code })}/>}</aside>
         <section className="lf-panel lf-results" aria-labelledby="lf-results-title">
           <div className="lf-panel-head"><div><h2 id="lf-results-title">Компанії <span className="lf-count">{scoped.length}</span></h2>{chosen && <p>{chosen.query} · {chosen.city}</p>}</div><a className="lf-btn lf-small" href={"/api/workspace?export=csv" + (selected ? "&campaign=" + encodeURIComponent(selected) : "")} download title="Завантажити таблицю для Excel або Google Таблиць"><Download size={15}/> Таблиця</a><label className="lf-status-filter"><ListFilter size={16}/><span className="sr-only">Фільтр за статусом</span><select value={status} onChange={e => setStatus(e.target.value as Status | "all")}><option value="all">Усі статуси</option>{Object.entries(statuses).map(([id, name]) => <option value={id} key={id}>{name}</option>)}</select></label></div>
           <div className="lf-tabs" aria-label="Пріоритет компаній">{(["all", "high", "review", "low"] as const).map(id => <button key={id} aria-pressed={priority === id} onClick={() => setPriority(id)}>{id === "all" ? "Усі" : id === "high" ? "Високий" : id === "review" ? "Уточнити" : "Низький"} <span>{id === "all" ? byStatus.length : byStatus.filter(l => l.priority === id).length}</span></button>)}</div>
-          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
+          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} sender={data?.sender} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
             <div className="lf-empty" aria-live="polite"><span className="lf-empty-icon">{loading || checkingSelection ? <LoaderCircle className="animate-spin"/> : <Search/>}</span>
               <h3>{loading ? "Відкриваємо кабінет" : !data ? "Не вдалося відкрити кабінет" : scoped.length ? "За цими фільтрами компаній немає" : checkingSelection ? "Пошук триває" : campaigns.length ? "Для цього пошуку ще немає компаній" : "Тут з’являться знайдені компанії"}</h3>
               <p>{loading ? "Завантажуємо збережені пошуки та результати." : !data ? "Спробуйте оновити дані." : scoped.length ? "Змініть пріоритет або статус, щоб побачити інші результати." : checkingSelection ? "Результати з’являтимуться в міру перевірки сайтів." : campaigns.length ? "Стан останньої перевірки вказано в картці пошуку." : "Створіть перший пошук. У кожній картці будуть висновок перевірки, його джерела та статус роботи."}</p>
               {scoped.length > 0 && <button className="lf-btn lf-small" onClick={() => { setPriority("all"); setStatus("all"); }}>Скинути фільтри</button>}
             </div>}
-          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет отримують компанії з підтвердженим контактом і конкретною проблемою, пов’язаною з вашою послугою. Неповні відомості потрапляють на уточнення. Відкрийте «Докази й контакти», щоб перевірити висновок.</p></details>
+          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет отримують компанії з підтвердженим контактом і конкретною проблемою, пов’язаною з вашою послугою. Лише повільний сайт — не привід: він стає високим разом з іншою серйозною проблемою або коли швидкість нижча за 25 зі 100. Спершу йдуть непрацюючі сайти й домени, що закінчуються, потім компанії без сайту. Неповні відомості потрапляють на уточнення. Відкрийте «Докази й контакти», щоб перевірити висновок.</p></details>
         </section>
       </div>
     </main><footer className="lf-foot"><div className="lf-container">Lead Finder <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div></footer>

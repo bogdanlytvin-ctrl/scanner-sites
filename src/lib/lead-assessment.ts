@@ -1,6 +1,9 @@
 import * as cheerio from "cheerio/slim";
 import { SourceError, httpFailure, parseRetryAfter } from "./failures";
+import { VERY_SLOW, leadScore, plural, workingSummary, type LeadFacts } from "./lead-rules";
 import { safeFetch } from "./ssrf";
+
+export { leadScore };
 
 export type LeadService = "website" | "booking";
 
@@ -28,9 +31,9 @@ export interface LeadAssessment {
   score?: number;
 }
 
-export type LeadKind = "no-site" | "social" | "placeholder" | "closed" | "dead" | "site" | "unclear";
+export type LeadKind = "no-site" | "social" | "placeholder" | "closed" | "dead" | "site" | "foreign" | "unclear";
 
-type Candidate = { name: string; website: string; phone?: string; email?: string; osmId: string; facebook?: string; instagram?: string; telegram?: string; type?: string; lat?: number; lng?: number; sources?: string[] };
+type Candidate = { name: string; altName?: string; address?: string; openingHours?: string; website: string; phone?: string; email?: string; osmId: string; facebook?: string; instagram?: string; telegram?: string; type?: string; lat?: number; lng?: number; sources?: string[] };
 /** Real-browser check (Chromium + Lighthouse on the VPS): mobile score and a phone screenshot. */
 export type ProbeResult = { score: number | null; lcp?: string | null; screenshot?: string | null; html?: string | null; cert?: { validTo: string; issuer?: string } | null };
 export type AssessOptions = {
@@ -88,7 +91,7 @@ function expiryGaps(domain: string | null, cert: ProbeResult["cert"], now: numbe
       gaps.push({ label: "Домен прострочено " + dateUa(domain) + " — сайт може зникнути будь-якої миті", strong: true, pitch: "терміново продовжити домен", missing: "продовженого домену (закінчився " + dateUa(domain) + ")" });
       expiry = { what: "domain", date: domain };
     } else if (left <= 60) {
-      gaps.push({ label: "Домен закінчується " + dateUa(domain) + " (через " + plural(left, "день", "дні", "днів") + ") — якщо не продовжити, сайт зникне", strong: left <= 30, pitch: "продовжити домен", missing: "продовженого домену (до " + dateUa(domain) + ")" });
+      gaps.push({ label: "Домен закінчується " + dateUa(domain) + " — якщо не продовжити, сайт зникне", strong: left <= 30, pitch: "продовжити домен", missing: "продовженого домену (до " + dateUa(domain) + ")" });
       expiry = { what: "domain", date: domain };
     }
   }
@@ -96,32 +99,11 @@ function expiryGaps(domain: string | null, cert: ProbeResult["cert"], now: numbe
     const left = days(cert.validTo);
     const limit = autoRenewing.test(cert.issuer || "") ? 7 : 21;
     if (left >= 0 && left <= limit) {
-      gaps.push({ label: "SSL-сертифікат закінчується " + dateUa(cert.validTo) + " (через " + plural(left, "день", "дні", "днів") + ") — далі браузер покаже «Небезпечний сайт»", strong: true, pitch: "оновити SSL-сертифікат і налаштувати автопродовження", missing: "чинного SSL-сертифіката (до " + dateUa(cert.validTo) + ")" });
+      gaps.push({ label: "SSL-сертифікат закінчується " + dateUa(cert.validTo) + " — далі браузер покаже «Небезпечний сайт»", strong: true, pitch: "оновити SSL-сертифікат і налаштувати автопродовження", missing: "чинного SSL-сертифіката (до " + dateUa(cert.validTo) + ")" });
       if (!expiry || Date.parse(cert.validTo) < Date.parse(expiry.date)) expiry = { what: "ssl", date: new Date(cert.validTo).toISOString() };
     }
   }
   return { gaps, expiry };
-}
-
-/** 0–100: how worth a call the lead is. Clear reason to sell + certainty + a way to reach them. */
-export function leadScore(a: LeadAssessment, branches = 1, now = Date.now()): number {
-  const strong = (a.gaps || []).filter(g => g.strong).length;
-  const minor = (a.gaps || []).length - strong;
-  const base: Record<LeadKind, number> = {
-    "no-site": 62, social: 68, placeholder: 80, closed: 82, dead: 78, unclear: 20,
-    site: a.priority === "low" && !strong ? 12 + Math.min(4, minor) * 3 : 30 + Math.min(4, strong) * 12 + Math.min(4, minor) * 3,
-  };
-  let score = base[a.kind || "unclear"];
-  if (a.expiry) {
-    const left = (Date.parse(a.expiry.date) - now) / DAY_MS;
-    if (left <= 30) score = Math.max(score, a.expiry.what === "domain" ? 90 : 84);
-  }
-  if ((a.gaps || []).some(g => /^Повільний на телефоні/.test(g.label) && g.strong)) score += 4;
-  score += !a.contact ? -30 : a.contact.kind === "phone" ? 10 : a.contact.kind === "email" ? 6 : 3;
-  if (a.confidence === "verified") score += 3;
-  if (branches > 1) score += 4;
-  if (/^Назви компанії на сторінці немає/.test(a.summary)) score = Math.min(score, 45);
-  return Math.max(1, Math.min(99, Math.round(score)));
 }
 
 // Niches where clients expect to book online; hotels book rooms, the rest book a visit.
@@ -276,7 +258,7 @@ function parsePage(html: string, url: string) {
     // A "Записатися"/"Book now" control of any kind, or a known booking system on the page.
     booking: bookingWidget.test(html) || $("a, button, [role=button], input[type=submit]").filter((_, el) => bookingLabel.test(($(el).text() || $(el).attr("value") || $(el).attr("aria-label") || "").trim())).length > 0,
   };
-  return { identityText, contacts, links, fixedWidth, signals, weight, parked, unconfigured, scripted, blocked, readable: !blocked && !parked && !unconfigured && (body.length >= 60 || scripted) };
+  return { identityText, text: body, contacts, links, fixedWidth, signals, weight, parked, unconfigured, scripted, blocked, readable: !blocked && !parked && !unconfigured && (body.length >= 60 || scripted) };
 }
 
 /** Latest plausible year next to a ©/copyright marker; null when there is no trustworthy marker. */
@@ -314,11 +296,6 @@ const PRESENCE = ["viewport", "form", "telLink", "mailLink", "messengers", "widg
 
 /** What a visitor would miss, judged only from what the HTML shows. Script-built pages skip checks they cannot see. */
 /** Rough speed estimate without Google PageSpeed: only what the HTML and the response show. */
-const plural = (n: number, one: string, few: string, many: string) => {
-  const t = n % 10, teen = n % 100 >= 11 && n % 100 <= 14;
-  return n + " " + (teen || t === 0 || t >= 5 ? many : t === 1 ? one : few);
-};
-
 function slowHints(page: NonNullable<PageReading["page"]>, ms: number, bytes: number): string[] {
   const w = page.weight, hints: string[] = [];
   if (ms > 2000) hints.push("сервер відповідає за " + (ms / 1000).toFixed(1).replace(".", ",") + " с");
@@ -382,7 +359,7 @@ function siteGaps(page: NonNullable<PageReading["page"]>, finalUrl: string, ms: 
   if (speed.length)
     gaps.push({
       label: "Сайт, ймовірно, повільний на телефоні: " + speed.join(", "),
-      strong: speed.length >= 3, pitch: "прискорити сайт", missing: "швидкості (" + speed.join(", ") + ")",
+      strong: speed.length >= 3 && gaps.some(g => g.strong), pitch: "прискорити сайт", missing: "швидкості (" + speed.join(", ") + ")",
     });
   return gaps;
 }
@@ -484,7 +461,23 @@ function matchesBusiness(candidate: Candidate, page: ReturnType<typeof parsePage
   const pageWords = new Set(words(page.identityText));
   const distinctive = words(candidate.name).filter(word => word.length >= 3 && !genericName.test(word));
   const nameMatches = distinctive.length > 0 && distinctive.every(word => hasWord(pageWords, word));
+  if (candidate.altName && matchesBusiness({ ...candidate, name: candidate.altName, altName: undefined }, page, url)) return true;
   return nameMatches || page.contacts.some(item => sameContact(candidate, item)) || (url !== "" && domainMatches(candidate.name, url));
+}
+
+/**
+ * Nothing on the page points to the company: no word of its name and not its phone, anywhere in the text.
+ * The domain may have passed to someone else, or the map has a wrong link — a person has to look.
+ */
+function looksForeign(candidate: Candidate, pages: ReturnType<typeof parsePage>[]): boolean {
+  const phone = (candidate.phone || "").replace(/\D/g, "").slice(-9);
+  const names = words(candidate.name + " " + (candidate.altName || "")).filter(word => word.length >= 3 && !genericName.test(word));
+  if (phone.length < 9 || !names.length || pages.some(page => page.scripted || page.text.length < 300)) return false;
+  return pages.every(page => {
+    const pageWords = new Set(words(page.text + " " + page.identityText));
+    return !page.text.replace(/\D/g, "").includes(phone) && !page.contacts.some(item => item.value.replace(/\D/g, "").includes(phone))
+      && !names.some(word => hasWord(pageWords, word));
+  });
 }
 
 /** Check only links advertised by the business. Confirm an actionable issue before ranking it high. */
@@ -518,10 +511,10 @@ async function pageSpeed(url: string, key: string): Promise<{ score: number; lcp
   return { score: Math.round(score * 100), lcp: data.lighthouseResult.audits?.["largest-contentful-paint"]?.displayValue || "" };
 }
 
-export async function assessLead(candidate: Candidate & { branches?: number }, service: LeadService, options: AssessOptions = {}): Promise<LeadAssessment> {
+export async function assessLead(candidate: Candidate & LeadFacts, service: LeadService, options: AssessOptions = {}): Promise<LeadAssessment> {
   const result = await assessOnce(candidate, service, options);
   result.kind ||= "unclear";
-  result.score = leadScore(result, candidate.branches || 1, options.now ?? Date.now());
+  result.score = leadScore(result, candidate, options.now ?? Date.now());
   return result;
 }
 
@@ -589,6 +582,7 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
     // Full second read: after a transient failure it gives a page we can still assess.
     let repeat = await readPage(home);
     assessment.evidence.push({ label: "Повторна перевірка · " + statusLabel(repeat), url: repeat.url });
+    const tries = [reading, repeat];
     const host = new URL(home).hostname;
     // Google closed all free business.site websites in 2024: the owner often still thinks the site exists.
     if (looksDead(repeat) && /(^|\.)business\.site$/i.test(host)) {
@@ -602,6 +596,7 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       await new Promise(resolve => setTimeout(resolve, 2000));
       const last = await readPage(home, false, 15_000);
       assessment.evidence.push({ label: "Третя перевірка (довше очікування) · " + statusLabel(last), url: last.url });
+      tries.push(last);
       if (!looksDead(last)) repeat = last;
     }
     // The map may add a "www." the domain never had: the site itself can be fine without it.
@@ -641,7 +636,9 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       if (reading.status === 525 || reading.status === 526)
         return hotLead("Сайт не відкривається через помилку SSL-сертифіката (" + statusLabel(reading) + ").",
           "Запропонуйте полагодити SSL-сертифікат і налаштувати HTTPS.");
-      return hotLead("Сайт компанії двічі не відкрився (" + statusLabel(reading) + ", потім " + statusLabel(repeat) + ").",
+      const times = tries.length > 2 ? "тричі" : "двічі";
+      return hotLead(tries.every(t => !t.status) ? "Сайт компанії не відповів " + times + " поспіль."
+        : "Сайт компанії " + times + " не відкрився (" + [...new Set(tries.map(statusLabel))].join(", потім ") + ").",
         "Запропонуйте відновити або зробити новий сайт: зараз клієнти бачать помилку.");
     }
     reading = repeat;
@@ -673,6 +670,12 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   if (!identityPage) {
     assessment.summary = "Назву або контакт на сайті не вдалося звірити з карткою компанії.";
     assessment.suggestion = "Звірте, чи це офіційний сайт саме цієї компанії.";
+    if (service === "website" && looksForeign(candidate, [page, ...(contactPage?.page ? [contactPage.page] : [])])) {
+      assessment.kind = "foreign";
+      assessment.summary = "Можливо, сайт із карти вже не їхній: на ньому немає ні назви, ні телефону компанії.";
+      assessment.suggestion = "Відкрийте сайт і перевірте. Якщо він чужий, це сильний привід: «посилання з карти веде ваших клієнтів на інший сайт».";
+      assessment.evidence.push({ label: "У тексті сторінки не знайдено назви й телефону з карти", url: reading.url });
+    }
     return assessment;
   }
 
@@ -790,7 +793,8 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       if (speed.score < 70)
         gaps.push({
           label: "Повільний на телефоні: швидкість " + speed.score + "/100" + (speed.lcp ? " (основний вміст за " + speed.lcp + ")" : ""),
-          strong: speed.score < 50, pitch: "прискорити сайт на телефоні", missing: "швидкості на телефоні (" + speed.score + "/100)",
+          // Together with another serious gap it is one more reason to call; alone only when the site is barely usable.
+          strong: speed.score < VERY_SLOW || (speed.score < 50 && gaps.some(g => g.strong)), pitch: "прискорити сайт на телефоні", missing: "швидкості на телефоні (" + speed.score + "/100)",
         });
     }
   }
@@ -804,7 +808,7 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       const pitch = (strong.length ? strong : gaps).slice(0, 3).map(g => g.pitch).join(", ");
       assessment.summary = strong.length
         ? "На сайті немає: " + strong.map(g => g.missing || g.label).join(", ") + "."
-        : "Сайт працює, але є що покращити (" + gaps.length + " " + (gaps.length === 1 ? "пункт" : gaps.length < 5 ? "пункти" : "пунктів") + ").";
+        : workingSummary(gaps.length);
       assessment.suggestion = assessment.contact ? "Запропонуйте " + pitch + "." : "Контакту на карті немає — знайдіть телефон кнопкою «Знайти телефон у Google» або в Google Картах.";
       if (strong.length) {
         assessment.confidence = "verified";

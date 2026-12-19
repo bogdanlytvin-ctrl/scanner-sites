@@ -338,7 +338,8 @@ test("client report: a public snapshot without notes, signed with the sender's c
   assert.ok(!("score" in body) && !("status" in body));
   // The letter is signed with the saved contacts.
   snap = await (await workspaceRequest(makeReq({ action: "draft", id }, cookie), ns)).json();
-  assert.match(snap.leads[0].draft.text, /Богдан <b>, \+380 50 123 45 67$/);
+  assert.match(snap.leads[0].draft.text, /Богдан <b>, \+380 50 123 45 67\n\nКоротко, що саме я помітив: https:\/\/scanner\.example\/r\//);
+  assert.ok(snap.leads[0].draft.text.endsWith(token), "the letter carries the live report link");
   // A new report replaces the old link; deleting removes it.
   snap = await (await workspaceRequest(makeReq({ action: "report", id }, cookie), ns)).json();
   const second = snap.leads[0].report.token;
@@ -754,4 +755,84 @@ test("a stale tab cannot replace a saved letter or spend a generation", async ()
   delete lead.draft.revision;
   workspace.saveLead(lead);
   assert.equal((await post(workspace, { action: "draft", id, revision: lead.draft.at })).status, 200);
+});
+
+const many = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ ...site, osmId: "node/" + (100 + i), name: "Фірма" + "абвгдежзиклмнопрстуф"[i % 20] + "ко" + "абвгдежзик"[Math.floor(i / 20)], website: "https://f" + i + ".example", ...extra }));
+async function opened(businesses, extra) {
+  const { objects, ns } = environment({ discoverBusinessesAt: async () => ({ businesses, source: "Map" }), assessLead: async () => ({ ...assessment, checkedAt: new Date().toISOString() }), ...extra });
+  const r = await workspaceRequest(makeReq({ ...params, cadence: "manual", service: "website" }), ns);
+  const cookie = r.headers.get("set-cookie").split(";")[0];
+  const { campaigns: [c] } = await r.json();
+  const w = [...objects.entries()].find(([name]) => name.startsWith("user:"))[1];
+  const work = async () => { do await tick(w, c.id); while (!["done", "error"].includes(w.get(c.id).phase)); };
+  const again = async (action) => {
+    w.save({ ...w.get(c.id), lastStarted: 0 }, null);
+    const response = await workspaceRequest(makeReq({ action, id: c.id }, cookie), ns);
+    assert.equal(response.status, 200);
+    await work();
+    return (await (await workspaceRequest(makeReq(null, cookie), ns)).json());
+  };
+  await work();
+  return { w, id: c.id, again, ns, cookie };
+}
+
+test("«more» adds only companies not checked yet, shows how many are left and stops at the end", async () => {
+  const { w, id, again } = await opened(many(30));
+  assert.deepEqual([w.get(id).found, w.get(id).known], [30, 12]);
+  let snap = await again("more");
+  assert.equal(snap.leads.length, 24);
+  assert.equal(snap.campaigns[0].known, 24);
+  assert.ok(!("more" in snap.campaigns[0]));
+  snap = await again("more");
+  assert.equal(snap.leads.length, 30);
+  assert.equal(snap.campaigns[0].known, 30);
+  snap = await again("more");
+  assert.equal(snap.leads.length, 30);
+  assert.equal(snap.campaigns[0].message, "Усі знайдені компанії вже перевірено.");
+  snap = await again("run");
+  assert.equal(snap.campaigns[0].total, 12, "an ordinary run still re-checks");
+});
+
+test("an ordinary run keeps to 60 cards and «more» to 120", async () => {
+  const { w, id, again } = await opened(many(200));
+  let snap;
+  for (let i = 0; i < 6; i++) snap = await again("run");
+  assert.equal(snap.leads.length, 60);
+  for (let i = 0; i < 6; i++) snap = await again("more");
+  assert.equal(snap.leads.length, 120);
+  assert.match(snap.campaigns[0].message, /120/);
+  assert.equal(w.get(id).found, 200);
+});
+
+test("«more» obeys the pause and the one-minute limit", async () => {
+  const { w, id, ns, cookie } = await opened(many(30));
+  assert.equal((await workspaceRequest(makeReq({ action: "more", id }, cookie), ns)).status, 429);
+  w.save({ ...w.get(id), lastStarted: 0, paused: true }, null);
+  assert.equal((await workspaceRequest(makeReq({ action: "more", id }, cookie), ns)).status, 409);
+  assert.equal((await workspaceRequest(makeReq({ action: "more", id }), ns)).status, 404, "another cabinet cannot touch the search");
+});
+
+test("state and non-profit bodies are left out and counted", async () => {
+  const { w, id } = await opened([...many(3), { ...site, osmId: "node/1", name: "Кваліфікаційно-дисциплінарна комісія адвокатури" }, { ...site, osmId: "node/2", name: "Щось", type: "government", website: "https://gov.example" }]);
+  assert.deepEqual([w.get(id).found, w.get(id).skipped], [3, 2]);
+});
+
+test("letters describe the real situation: a hot lead with a working site is not called broken", async () => {
+  const { offerFacts, templateOffer } = await import("../worker/workspace.js");
+  const facts = (lead) => offerFacts({ name: "Maxilla", website: "https://maxilla.example", summary: "", ...lead }, { city: "Дніпро" });
+  const works = facts({ priority: "high", kind: "site", gaps: [{ label: "Немає онлайн-запису", strong: true }] });
+  assert.equal(works.situation, "сайт працює, але є що покращити");
+  assert.doesNotMatch(templateOffer(works).text, /бачать помилку/);
+  assert.equal(facts({ priority: "high", gaps: [{ label: "Немає HTTPS", strong: true }] }).situation, "сайт працює, але є що покращити");
+  assert.equal(facts({ priority: "high", kind: "dead" }).situation, "сайт не працює");
+  assert.match(templateOffer(facts({ priority: "high", kind: "social" })).text, /немає власного сайту/);
+  assert.match(templateOffer(facts({ priority: "review", kind: "foreign" })).text, /не знайшов ні вашої назви/);
+});
+
+test("the page cannot choose the address of the report link", async () => {
+  const { w, ns, cookie } = await opened(many(1), { writeOffer: async () => ({ subject: "Т", text: "Лист" }) });
+  const { leads: [lead] } = await w.snapshot().json();
+  w.saveLead({ ...w.leadRow(lead.id), report: { token: "a".repeat(32), at: new Date().toISOString() } });
+  const snap = await (await workspaceRequest(makeReq({ action: "draft", id: lead.id, origin: "https://evil.example" }, cookie), ns)).json();
+  assert.match(snap.leads[0].draft.text, /https:\/\/scanner\.example\/r\/a{32}$/);
 });
