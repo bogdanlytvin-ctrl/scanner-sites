@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Activity, ArrowUpRight, CalendarClock, Check, ChevronDown, BarChart3, CircleHelp, ClipboardList, Copy, Download, FileText, Mail, MessageCircle, PenLine, Phone, Send, UserRound, ExternalLink, KeyRound, ListFilter, LoaderCircle, MapPin, Pause, Play, Plus, Radar, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { COUNTRIES, citiesForCountry, nicheChipsForCountry } from "@/lib/countries";
 import { salesAnalytics } from "@/lib/analytics";
+import type { Today, TodayPick } from "@/lib/today";
 import { displayName, mobileUa, plural } from "@/lib/lead-rules";
 import "./workspace.css";
 
@@ -37,7 +38,7 @@ type Lead = {
   kind?: string; statusAt?: string; history?: { status: string; at: string }[];
 };
 type Sender = { name: string; phone: string; email: string; telegram: string; site: string; priceWebsite?: string; priceBooking?: string };
-type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; perSearch?: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage };
+type Snapshot = { campaigns: Campaign[]; leads: Lead[]; limits: { campaigns: number; perRun: number; perSearch?: number; draftsPerDay?: number; reportsPerDay?: number }; sender?: Sender | null; usage?: Usage; today?: Today };
 type UsageRow = { resource: string; calls: number; failed: number; refused: number; denied: number; ms: number; input: number; output: number; cost?: number };
 type Usage = {
   days: number; resources: UsageRow[]; today: { drafts: number; reports: number };
@@ -372,6 +373,47 @@ function LeadCard({ lead, recheck, running, sender, campaign, busy, drafting, sa
   </article>;
 }
 
+/** The messengers get the text through the clipboard; Telegram and mail can also open with it. */
+function TodayItem({ pick, busy, running, written, skip, recheck }: { pick: TodayPick; busy: boolean; running: boolean; written: () => void; skip: () => void; recheck: () => void }) {
+  const [edit, setEdit] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const text = edit ?? pick.text;
+  const copy = async (after = "") => {
+    try { await navigator.clipboard.writeText(text); setNote("Текст скопійовано." + after); } catch { setNote("Не вдалося скопіювати: виділіть текст і скопіюйте вручну."); }
+  };
+  return <li className="lf-today-item">
+    <h3>{pick.name}</h3>
+    <p className="lf-today-reason">{pick.reason}</p>
+    {pick.stale && <p className="lf-today-stale">Перевіряли понад два тижні тому. <button disabled={busy || running} onClick={recheck}>{running ? "Перевіряємо…" : "Перевірити ще раз"}</button></p>}
+    <label><span className="sr-only">Повідомлення для {pick.name}</span><textarea rows={6} maxLength={1500} value={text} onChange={e => { setEdit(e.target.value); setNote(""); }}/></label>
+    <div className="lf-today-send">
+      {pick.channel === "mobile" && <>
+        <a className="lf-btn" href={"viber://chat?number=" + encodeURIComponent(pick.to)} onClick={() => void copy(" Вставте його в чат Viber.")}><MessageCircle size={16}/> Viber</a>
+        <a className="lf-btn" href={"https://t.me/" + pick.to + "?text=" + encodeURIComponent(text)} target="_blank" rel="noreferrer" onClick={() => void copy(" Якщо чат порожній, вставте його.")}><Send size={16}/> Telegram</a>
+      </>}
+      {pick.channel === "social" && publicLink(pick.to) && <a className="lf-btn" href={publicLink(pick.to)} target="_blank" rel="noreferrer" onClick={() => void copy(" Вставте його в повідомлення.")}><MessageCircle size={16}/> Відкрити сторінку</a>}
+      {pick.channel === "email" && <a className="lf-btn" href={"mailto:" + encodeURIComponent(pick.to) + "?subject=" + encodeURIComponent("Сайт «" + pick.name + "»") + "&body=" + encodeURIComponent(text)}><Mail size={16}/> Лист</a>}
+      {(pick.channel === "mobile" || pick.channel === "phone") && <a className="lf-btn" href={"tel:" + pick.to.replace(/[^\d+]/g, "")}><Phone size={16}/> Подзвонити</a>}
+      <button className="lf-btn" onClick={() => void copy()}><Copy size={16}/> Копіювати</button>
+    </div>
+    <p className="lf-today-note" role="status">{note}</p>
+    <div className="lf-today-done"><button className="lf-btn lf-primary" disabled={busy} onClick={written}><Check size={16}/> {pick.channel === "phone" ? "Подзвонив" : "Написав"}</button>
+      <button className="lf-btn" disabled={busy} onClick={skip}>Не підходить</button></div>
+  </li>;
+}
+
+function TodayPanel({ today, busy, running, mark, recheck }: { today: Today; busy: boolean; running: (id: string) => boolean; mark: (id: string, status: Status) => Promise<boolean>; recheck: (id: string) => void }) {
+  const [last, setLast] = useState<{ id: string; name: string; status: Status } | null>(null);
+  const set = async (pick: TodayPick, status: Status) => { if (await mark(pick.id, status)) setLast({ id: pick.id, name: pick.name, status }); };
+  const finished = today.done >= today.goal;
+  return <section className="lf-panel lf-today" aria-labelledby="lf-today-title">
+    <div className="lf-today-head"><h2 id="lf-today-title">Кому написати сьогодні</h2><p>{finished ? "На сьогодні все" : "Написано " + today.done + " з " + today.goal}</p></div>
+    {last && <p className="lf-today-undo" role="status">«{last.name}»: {last.status === "contacted" ? "позначено як «Звернувся»" : "пропущено"}. <button disabled={busy} onClick={async () => { if (await mark(last.id, "new")) setLast(null); }}>Скасувати</button></p>}
+    {today.picks.length > 0 ? <ol className="lf-today-list">{today.picks.map(p => <TodayItem key={p.id} pick={p} busy={busy} running={running(p.id)} written={() => void set(p, "contacted")} skip={() => void set(p, "skipped")} recheck={() => recheck(p.id)}/>)}</ol>
+      : <p className="lf-today-empty">{finished ? "Завтра тут буде нова п'ятірка. Хто не відповість, про тих нагадаємо через 3 дні." : "Більше немає компаній із причиною написати й контактом. Додайте пошук в іншому місті або ніші."}</p>}
+  </section>;
+}
+
 /** The contacts shown at the end of every client report and used to sign letters. */
 function SenderPanel({ sender, busy, save }: { sender?: Sender | null; busy: boolean; save: (s: Sender, changed: string[]) => Promise<boolean> }) {
   const empty: Sender = { name: "", phone: "", email: "", telegram: "", site: "", priceWebsite: "", priceBooking: "" };
@@ -485,6 +527,10 @@ export default function Home() {
     <main className="lf-container lf-main">
       <div className="lf-title-row"><div><h1>Пошук клієнтів</h1><p>Задайте нішу та місто. Перевірки продовжаться, коли ви закриєте сайт.</p></div><div className="lf-tools"><button className="lf-btn" aria-pressed={showAnalytics} disabled={!data} onClick={() => setShowAnalytics(v => !v)}><BarChart3 size={15}/> Аналітика</button><button className="lf-btn" disabled={mutating || loading} onClick={() => void refresh()}><RefreshCw size={15}/> Оновити</button></div></div>
       {showAnalytics && data && <><AnalyticsPanel data={data}/><UsagePanel data={data}/></>}
+      {data?.today && leads.length > 0 && <TodayPanel today={data.today} busy={mutating}
+        running={id => campaigns.some(c => c.id === leads.find(l => l.id === id)?.campaignId && !c.paused && [...activePhases, "retry"].includes(c.phase))}
+        mark={(id, value) => mutate({ action: "status", id, status: value })}
+        recheck={id => void mutate({ action: "recheck", id: leads.find(l => l.id === id)?.campaignId, lead: id })}/>}
       <div className="lf-metrics" aria-label="Зведення кабінету">
         <div><span><CalendarClock /> Збережені пошуки</span><strong>{data ? campaigns.length : "—"}</strong></div>
         <div><span><ClipboardList /> Компанії в кабінеті</span><strong>{data ? leads.length : "—"}</strong></div>

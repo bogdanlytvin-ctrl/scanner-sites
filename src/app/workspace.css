@@ -210,3 +210,25 @@
 .lf-table th, .lf-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .lf-table td:first-child { white-space: normal; min-width: 140px; }
 .lf-remind { margin: 6px 0; padding: 6px 10px; border-radius: 7px; background: #eef4ff; color: #1d3a6e; font-size: .85rem; font-weight: 600; }
+
+/* Whom to write today */
+.lf-today { margin-top: 24px; border-color: #9dbb8f; }
+.lf-today-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; padding: 18px 20px; background: #dcebc4; border-radius: 11px 11px 0 0; }
+.lf-today-head h2 { font-size: 1.45rem; font-weight: 660; letter-spacing: -.035em; }
+.lf-today-head p { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.lf-today-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); }
+.lf-today-item { display: flex; flex-direction: column; min-width: 0; padding: 18px 20px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.lf-today-item h3 { font-size: 1.15rem; font-weight: 640; letter-spacing: -.02em; }
+.lf-today-reason { margin: 4px 0 10px; color: #8a2a12; font-weight: 560; }
+.lf-today-stale { margin: 0 0 10px; color: var(--muted); font-size: .875rem; }
+.lf-today-stale button, .lf-today-undo button { color: var(--green); text-decoration: underline; text-underline-offset: 3px; padding: 6px 2px; }
+.lf-today-item textarea { width: 100%; min-height: 232px; field-sizing: content; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #f7faf5; color: var(--ink); font: inherit; font-size: 1rem; line-height: 1.45; resize: vertical; }
+.lf-today-send, .lf-today-done { display: flex; flex-wrap: wrap; gap: 8px; }
+.lf-today-send { margin-top: 10px; }
+.lf-today-send .lf-btn, .lf-today-done .lf-btn { min-height: 44px; }
+.lf-today-done { margin-top: auto; }
+.lf-today-done .lf-primary { flex: 1; }
+.lf-today-note { min-height: 1.4em; margin: 6px 0; color: var(--green); font-size: .875rem; }
+.lf-today-undo { margin: 0; padding: 8px 20px; border-top: 1px solid var(--line); background: var(--wash); }
+.lf-today-empty { margin: 0; padding: 18px 20px; border-top: 1px solid var(--line); color: var(--muted); }
+@media (max-width: 660px) { .lf-today-head, .lf-today-item, .lf-today-undo, .lf-today-empty { padding-inline: 14px; } }

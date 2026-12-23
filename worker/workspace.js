@@ -1,5 +1,6 @@
 import { SourceError, classify, retryDelay } from "../src/lib/failures.ts";
 import { displayName, isEmptyEntry, isJunkName, isPublicBody, refreshSaved, withoutBlanks } from "../src/lib/lead-rules.ts";
+import { todayList } from "../src/lib/today.ts";
 import { Budget, Ledger, SEARCHES_PER_DAY } from "./usage.js";
 
 // All user records live in a separate SQLite-backed Durable Object per private session.
@@ -846,6 +847,7 @@ export class Workspace {
           reportPrevious ? { reportPending: "replace" } :
           reportJob ? { reportPending: "publish" } : {}),
       })),
+      today: todayList(leads, campaigns, this.sender()),
       limits: LIMITS,
       usage: {
         ...this.ledger.report(this.services.rates),
