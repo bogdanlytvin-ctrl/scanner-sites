@@ -552,13 +552,16 @@ const NOW = Date.parse("2026-11-22T10:00:00Z");
 const inDays = n => new Date(NOW + n * 86_400_000).toISOString();
 const okSite = () => page(html('<a href="tel:+380501234567">Подзвонити</a><a href="https://t.me/x">Telegram</a><form><input type="tel"><textarea></textarea></form>'));
 
-test("a domain that expires within a month is a hot lead with the date; within two months a small note", async t => {
+test("a domain in its last week is a hot lead, within a month a reminder, within two months a small note", async t => {
   serve(t, okSite);
-  const soon = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(12) });
+  const soon = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(5) });
   assert.equal(soon.priority, "high");
   assert.match(gapsOf(soon)[0], /^!Домен закінчується \d\d\.\d\d\.2026 — якщо/);
   assert.equal(soon.expiry.what, "domain");
-  assert.ok(soon.score >= 90, "score " + soon.score);
+  assert.equal(soon.score, 80);
+  const month = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(20) });
+  assert.match(gapsOf(month)[0], /^Домен закінчується/);
+  assert.deepEqual([month.priority, month.score, month.expiry.what], ["review", 55, "domain"]);
   assert.ok(soon.evidence.some(e => /Домен оплачено до/.test(e.label)));
   const later = await assessLead(clinic, "website", { now: NOW, domainInfo: async () => inDays(45) });
   assert.match(gapsOf(later)[0], /^Домен закінчується \d\d\.\d\d\.2027 — якщо/);
@@ -671,7 +674,7 @@ test("speed alone is never a reason: 35 points at most; with another serious gap
     assert.equal(r.priority, "low", "score " + score);
     assert.ok(r.score <= 35, r.score);
   }
-  const both = await assessLead(clinic, "website", { now: NOW, probe: async () => ({ score: 35 }), domainInfo: async () => inDays(10) });
+  const both = await assessLead(clinic, "website", { now: NOW, probe: async () => ({ score: 35 }), domainInfo: async () => inDays(5) });
   assert.equal(both.priority, "high");
   assert.match(both.summary, /домену.*швидкості на телефоні \(35\/100\)/);
   const failed = await assessLead(clinic, "website", { probe: async () => { throw new Error("down"); } });
@@ -767,4 +770,15 @@ test("messengers depend on the country", async t => {
   assert.match(await gaps("ua"), /Telegram, Viber/);
   assert.match(await gaps("pl"), /месенджерів \(WhatsApp\)/);
   assert.doesNotMatch(await gaps("us"), /месенджерів/);
+});
+
+test("a name written together or with a niche word is still the same company", async t => {
+  const as = (name, title) => { t.mock.restoreAll(); serve(t, () => page(html("", title))); return assessLead({ ...clinic, name, website: "https://qq.example", phone: "+380671112233" }, "website"); };
+  for (const [name, title] of [["\"Техно плюс\" сервис центр", "Сервісний центр Техноплюс у Львові"], ["Автосервіс АвтоШанс", "Автошанс"], ["Техноплюс", "Техно Плюс"]]) {
+    const r = await as(name, title);
+    assert.equal(r.kind, "site", name);
+    assert.doesNotMatch(r.summary, /Назв/, name);
+  }
+  for (const [name, title] of [["Техно плюс", "Техно світ і плюшеві іграшки"], ["Автосервіс", "Автосервіс Іваненка"], ["Авто Плюс", "Авто для вас"]])
+    assert.notEqual((await as(name, title)).kind, "site", name);
 });

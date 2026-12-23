@@ -1,7 +1,7 @@
 import "./setup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-const { isEmptyEntry, isJunkName, isPublicSite, withoutBlanks, cleanAddress, isPublicBody, mobileUa, refreshSaved } = await import("../src/lib/lead-rules.ts");
+const { displayName, isEmptyEntry, isJunkName, isPublicSite, withoutBlanks, cleanAddress, isPublicBody, mobileUa, refreshSaved } = await import("../src/lib/lead-rules.ts");
 
 test("an address names the city once and leaves out the country", () => {
   assert.equal(cleanAddress("вул. Зелена, 5, Львів, Україна, 79007, Львів"), "вул. Зелена, 5, Львів, 79007");
@@ -79,10 +79,28 @@ test("public sites by domain, title and signature", () => {
   for (const name of ["Rathaus Apotheke", "Restaurant Rathauskeller", "Council Coffee", "Адвокат із захисту прав споживачів"]) assert.ok(!isPublicBody(name), name);
 });
 
-test("a saved card loses the day count that was true only on the day of the check", () => {
-  const r = refreshSaved({ ...saved, summary: "На сайті немає: продовженого домену (до 04.01.2027).", gaps: [{ label: "Домен закінчується 04.01.2027 (через 21 день) — якщо не продовжити, сайт зникне", strong: true }], expiry: { what: "domain", date: "2027-01-04T00:00:00Z" } }, Date.parse("2026-12-19T10:00:00Z"));
-  assert.equal(r.gaps[0].label, "Домен закінчується 04.01.2027 — якщо не продовжити, сайт зникне");
-  assert.equal(r.priority, "high");
+const DOMAIN_CARD = { ...saved, summary: "На сайті немає: продовженого домену (до 04.01.2027).", gaps: [{ label: "Домен закінчується 04.01.2027 (через 21 день) — якщо не продовжити, сайт зникне", strong: true }], expiry: { what: "domain", date: "2027-01-04T00:00:00Z" } };
+test("a saved domain date: a reminder until the last week, then hot; nothing once it passed unchecked", () => {
+  const early = refreshSaved(DOMAIN_CARD, Date.parse("2026-12-19T10:00:00Z"));
+  assert.equal(early.gaps[0].label, "Домен закінчується 04.01.2027 — якщо не продовжити, сайт зникне");
+  assert.deepEqual([early.priority, early.score, early.summary], ["review", 55, "Сайт працює, але є що покращити (1 пункт)."]);
+  const last = refreshSaved(DOMAIN_CARD, Date.parse("2026-12-30T10:00:00Z"));
+  assert.deepEqual([last.priority, last.score], ["high", 80]);
+  const passed = refreshSaved(DOMAIN_CARD, Date.parse("2027-01-20T10:00:00Z"));
+  assert.equal(passed.expiry, undefined);
+  assert.equal(passed.gaps.length, 0);
+  assert.notEqual(passed.priority, "high");
+  assert.match(passed.suggestion, /Перевірити ще раз/);
+  const lapsed = refreshSaved({ ...DOMAIN_CARD, checkedAt: "2027-01-10T00:00:00Z" }, Date.parse("2027-01-20T10:00:00Z"));
+  assert.deepEqual([lapsed.priority, lapsed.score], ["high", 95]);
+  const both = refreshSaved({ ...DOMAIN_CARD, summary: "На сайті немає: продовженого домену (до 04.01.2027), мобільної версії.", gaps: [...DOMAIN_CARD.gaps, { label: "Не адаптований під телефон", strong: true }] }, Date.parse("2026-12-19T10:00:00Z"));
+  assert.ok(both.gaps.every(g => g.strong));
+  for (const now of ["2026-12-19", "2026-12-30", "2027-01-20"]) { const once = refreshSaved(DOMAIN_CARD, Date.parse(now)); assert.deepEqual(refreshSaved(once, Date.parse(now)), once, now); }
+});
+
+test("private places are not taken for public ones", () => {
+  for (const name of ["Дитяча поліклініка Добробут", "Дитяча поліклініка «Добробут»", "Поліклініка 24", "City Hall Barbershop", "Department of Coffee", "КП-Сервіс"]) assert.ok(!isPublicBody(name), name);
+  for (const name of ["Дитяча поліклініка", "Дитяча поліклініка Деснянського району", "Дитяча поліклініка № 24", "Поліклініка №24", "Поліклініка 241", "City Hall", "Town Hall of Leeds", "Department of Health", "КП «Водоканал»"]) assert.ok(isPublicBody(name), name);
 });
 
 test("a saved public body steps down unless the user already works on it", () => {
@@ -93,4 +111,23 @@ test("a saved public body steps down unless the user already works on it", () =>
 
 test("cards with missing fields survive", () => {
   assert.doesNotThrow(() => refreshSaved({ name: "X", priority: "review" }));
+});
+
+test("municipal clinics and charities by name; private lawyers and clinics are not", () => {
+  for (const name of ["Стоматологическая поликлиника 1", "Стоматологическая поликлиника №1", "Дитяча стоматологічна поліклініка №3", "Детская поликлиника", "Поліклініка № 5", "Центр юридичної допомоги військовослужбовцям", "БФ Надія", "ГО Разом", "Благодійна організація Світло"]) assert.ok(isPublicBody(name), name);
+  for (const name of ["Поліклініка Оберіг", "Дитяча стоматологія", "Стоматологія 32", "Адвокат з допомоги військовим", "Адвокатське бюро допомоги військовослужбовцям", "Центр юридичної допомоги", "Голуб"]) assert.ok(!isPublicBody(name), name);
+  const old = refreshSaved({ ...saved, name: "Стоматологическая поликлиника 1", priority: "high", score: 97, status: "new" });
+  assert.deepEqual([old.kind, old.priority, old.score], ["public", "low", 0]);
+});
+
+test("a card named only by its niche shows the company's domain", () => {
+  assert.equal(displayName({ name: "Адвокат", website: "http://www.prolex.net.ua/", kind: "dead" }), "prolex.net.ua");
+  assert.equal(displayName({ name: "Юридична фірма", website: "https://firma.example" }), "firma.example");
+  assert.equal(displayName({ name: "Зубы", website: "" }), "Зубы");
+  assert.equal(displayName({ name: "Стоматолог", website: "https://facebook.com/x", kind: "social" }), "Стоматолог");
+  assert.equal(displayName({ name: "Адвокат Іваненко", website: "https://x.ua" }), "Адвокат Іваненко");
+});
+
+test("a saved «the link opened» summary becomes a conclusion", () => {
+  assert.equal(refreshSaved({ ...saved, summary: "Сторінка за посиланням «Контакти» відкрилася." }).summary, "Сайт працює, явної проблеми не виявлено.");
 });

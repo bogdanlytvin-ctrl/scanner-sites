@@ -1,6 +1,6 @@
 import * as cheerio from "cheerio/slim";
 import { SourceError, httpFailure, parseRetryAfter } from "./failures";
-import { PUBLIC_HINT, SECOND_CHECK, isPublicBody, isPublicSite, leadPriority, leadScore, plural, workingSummary, type LeadFacts } from "./lead-rules";
+import { DOMAIN_URGENT_DAYS, NO_ISSUE, PUBLIC_HINT, SECOND_CHECK, isPublicBody, isPublicSite, leadPriority, leadScore, plural, workingSummary, type LeadFacts } from "./lead-rules";
 import { safeFetch } from "./ssrf";
 
 export { leadScore };
@@ -107,7 +107,7 @@ function expiryGaps(domain: string | null, cert: ProbeResult["cert"], now: numbe
       gaps.push({ label: "Домен прострочено " + dateUa(domain) + " — сайт може зникнути будь-якої миті", strong: true, pitch: "терміново продовжити домен", missing: "продовженого домену (закінчився " + dateUa(domain) + ")" });
       expiry = { what: "domain", date: domain };
     } else if (left <= 60) {
-      gaps.push({ label: "Домен закінчується " + dateUa(domain) + " — якщо не продовжити, сайт зникне", strong: left <= 30, pitch: "продовжити домен", missing: "продовженого домену (до " + dateUa(domain) + ")" });
+      gaps.push({ label: "Домен закінчується " + dateUa(domain) + " — якщо не продовжити, сайт зникне", strong: left <= DOMAIN_URGENT_DAYS, pitch: "продовжити домен", missing: "продовженого домену (до " + dateUa(domain) + ")" });
       expiry = { what: "domain", date: domain };
     }
   }
@@ -142,7 +142,7 @@ type Contact = NonNullable<LeadAssessment["contact"]>;
 
 const bookingLabel = /записат|запис на|онлайн.запис|заброню|бронюва|book (?:now|online|a |an )|appointment|reserv(?:e|ation)|umów|rezerw|записать/i;
 const contactsLabel = /контакт|contact|kontakt|зв[’'ʼ]?яз/i;
-const genericName = /^(стоматологія|стоматологічна|стоматологічний|медична|медичний|приватна|міська|лікарня|клініка|піцерія|кафе|ресторан|готель|магазин|салон|краси|львів|київ|центр|dental|clinic|dentist|hotel|studio|restaurant|cafe|the|and|salon)$/;
+const genericName = /^(стоматологія|стоматологічна|стоматологічний|медична|медичний|приватна|міська|лікарня|клініка|піцерія|кафе|ресторан|готель|магазин|салон|краси|львів|київ|центр|автосервіс|автосервис|сто|шиномонтаж|автомийка|автомойка|сервіс|сервис|сервісний|сервисный|service|dental|clinic|dentist|hotel|studio|restaurant|cafe|the|and|salon)$/;
 const socialDomain = /(^|\.)(instagram\.com|facebook\.com|fb\.com|fb\.me|t\.me|linktr\.ee|wa\.me|tiktok\.com)$/i;
 // Hosted menu / link-in-bio pages: a business that has only these has no own website.
 const platformDomain = /(^|\.)(choiceqr\.com|qrboss\.com\.ua|taplink\.cc|taplink\.at|taplink\.ws|linkr\.bio|mssg\.me|beacons\.ai)$/i;
@@ -498,10 +498,18 @@ function domainMatches(name: string, url: string): boolean {
   });
 }
 
+/** "Техно плюс" on the map is "Техноплюс" on the site, and the other way round. */
+function spelledTogether(name: string[], text: string): boolean {
+  const joined = name.map(latin).join("");
+  if (joined.length < 8) return false;
+  const page = words(text).map(latin);
+  return page.some((word, i) => word === joined || (name.length === 1 && i > 0 && page[i - 1].length >= 3 && word.length >= 3 && page[i - 1] + word === joined));
+}
+
 function matchesBusiness(candidate: Candidate, page: ReturnType<typeof parsePage>, url = "") {
   const pageWords = new Set(words(page.identityText));
   const distinctive = words(candidate.name).filter(word => word.length >= 3 && !genericName.test(word));
-  const nameMatches = distinctive.length > 0 && distinctive.every(word => hasWord(pageWords, word));
+  const nameMatches = distinctive.length > 0 && (distinctive.every(word => hasWord(pageWords, word)) || spelledTogether(distinctive, page.identityText));
   if (candidate.altName && matchesBusiness({ ...candidate, name: candidate.altName, altName: undefined }, page, url)) return true;
   return nameMatches || page.contacts.some(item => sameContact(candidate, item)) || (url !== "" && domainMatches(candidate.name, url));
 }
@@ -721,7 +729,7 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       if (!second) {
         assessment.incomplete = "unreadable";
         assessment.summary = "Сайт не відкрився під час перевірки, але з іншого сервера це ще не підтверджено.";
-        assessment.suggestion = "Запустіть пошук ще раз або відкрийте сайт самі.";
+        assessment.suggestion = "Натисніть «Перевірити ще раз» або відкрийте сайт самі.";
         return assessment;
       }
       const opened = second.status >= 200 && second.status < 300 && Boolean(second.html);
@@ -840,8 +848,8 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
     if (!issue && target.status >= 200 && target.status < 300) {
       assessment.priority = "low";
       assessment.confidence = "verified";
-      assessment.summary = "Сторінка за посиланням «" + action.label + "» відкрилася.";
-      assessment.suggestion = "За цим переходом підстав для звернення не виявлено.";
+      assessment.summary = NO_ISSUE;
+      assessment.suggestion = "Підстав для звернення не виявлено.";
     } else if (!issue) {
       assessment.summary = "Результат переходу потребує перевірки у браузері.";
       assessment.suggestion = "Відкрийте посилання з картки та повторіть перехід.";
@@ -918,6 +926,9 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
   const domainDate = await domainLookup;
   const dates = expiryGaps(domainDate, cert, options.now ?? Date.now());
   // Expiry comes first: it is the most urgent reason to call.
+  // A month ahead it is a reminder; next to another serious gap it is one more reason to call.
+  if (domainDate && Date.parse(domainDate) - (options.now ?? Date.now()) <= 30 * DAY_MS && gaps.some(g => g.strong))
+    for (const g of dates.gaps) g.strong = true;
   gaps.unshift(...dates.gaps);
   if (dates.expiry) assessment.expiry = dates.expiry;
   if (domainDate) assessment.evidence.push({ label: "Домен оплачено до " + dateUa(domainDate) + " (реєстр доменів, RDAP)", url: rdapUrl(new URL(reading.url).hostname) || reading.url });
@@ -955,6 +966,11 @@ async function assessOnce(candidate: Candidate, service: LeadService, options: A
       } else if (gaps.filter(g => !g.extra).length >= 3 && assessment.priority === "low") assessment.priority = "review";
     }
     if (service === "website") for (const g of strong) assessment.evidence.push({ label: "Сайт · " + g.label, url: reading.url });
+  }
+  if (dates.expiry && Date.parse(dates.expiry.date) - (options.now ?? Date.now()) <= 30 * DAY_MS) {
+    // The registry (or the certificate itself) states the date: the reason is certain.
+    assessment.confidence = "verified";
+    if (assessment.priority === "low") assessment.priority = "review";
   }
   if (domainOnly) {
     if (assessment.priority === "high") assessment.priority = "review";

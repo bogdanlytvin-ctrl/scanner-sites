@@ -16,6 +16,11 @@ const BONUS = /^(Немає онлайн-запису|Немає онлайн-б
 
 // ─── Score ───────────────────────────────────────────────
 
+/** Most domains are renewed in their last days: until the final week the date is a friendly reminder, not a hot lead. */
+export const DOMAIN_URGENT_DAYS = 7;
+const DOMAIN_GAP = /^Домен (закінчується|прострочено)/;
+const daysTo = (iso: string, now: number) => (Date.parse(iso) - now) / DAY_MS;
+
 /** What the map says about a company: tells apart leads whose only finding is "no own site". */
 export type LeadFacts = { branches?: number; phone?: string; email?: string; address?: string; instagram?: string; facebook?: string; telegram?: string; sources?: string[]; openingHours?: string };
 
@@ -67,8 +72,8 @@ export function leadScore(a: LeadAssessment, facts: LeadFacts & { name?: string 
     default: score = 30;
   }
   if (a.expiry && verified) {
-    const left = (Date.parse(a.expiry.date) - now) / DAY_MS;
-    if (left <= 30) score = Math.max(score, a.expiry.what === "domain" ? Math.round(99 - clamp(left, 0, 30) / 30 * 14) : 84);
+    const left = daysTo(a.expiry.date, now);
+    if (left <= 30) score = Math.max(score, a.expiry.what === "ssl" ? 84 : left < 0 ? 95 : left <= DOMAIN_URGENT_DAYS ? 80 : 55);
   }
   if (!a.contact) score -= 30;
   if (/^Назви компанії на сторінці немає/.test(a.summary || "")) score = Math.min(score, 45);
@@ -88,20 +93,26 @@ const PUBLIC_TYPES = new Set(["government", "ngo", "townhall", "courthouse", "po
 // Letters around the word: \b does not know Cyrillic.
 const W = "(?<![\\p{L}\\p{N}])", E = "(?![\\p{L}\\p{N}])";
 const PUBLIC_NAMES = [
-  // Legal forms, written in capitals: КНП, КП, КЗ, ГО.
-  new RegExp(W + "(КНП|КП|КЗ|ГО)" + E, "u"),
+  // Legal forms, written in capitals.
+  new RegExp(W + "(КНП|КП|КЗ|ГО|БФ(?!\\s+[Шш]ин))(?!-\\p{L})" + E, "u"),
   new RegExp(W + "(комунальн\\p{L}*|коммунальн\\p{L}*)\\s+(некомерц|некоммерч|підприєм|предприят|заклад|учрежд|установ)", "iu"),
   new RegExp(W + "(комісія|комиссия|департамент|міністерство|министерство|прокуратура|держадміністрація|військкомат)" + E, "iu"),
   new RegExp(W + "(міська|сільська|селищна|обласна|районна|верховна|городская)\\s+рада" + E + "|" + W + "рад[аи]\\s+(адвокат|суддів|нотаріус|депутат)", "iu"),
   new RegExp(W + "(головн|державн|територіальн|обласн|міськ|районн)\\p{L}*\\s+(\\p{L}+\\s+)?(управління|інспекція)" + E + "|" + W + "державн\\p{L}*\\s+(\\p{L}+\\s+)?служба" + E, "iu"),
   new RegExp(W + "управління\\s+(юстиції|поліції|освіти|охорони|соціальн|праці|державн|культури|пенсійн)", "iu"),
   new RegExp(W + "(центр|служба|спілка|організація)\\p{L}*\\s+(\\p{L}+\\s+){0,2}захисту\\s+прав" + E + "|" + W + "уповноважен\\p{L}*.{0,40}прав\\s+людини|безоплатн\\p{L}*\\s+(вторинн\\p{L}*\\s+|первинн\\p{L}*\\s+)?(правов|правнич)", "iu"),
-  new RegExp(W + "(громадськ\\p{L}*\\s+(організац|спілк|об.єднан)|благодійн\\p{L}*\\s+(фонд|організац))", "iu"),
+  new RegExp(W + "(громадськ\\p{L}*\\s+(організац|спілк|об.єднан)|(благодійн|благотворительн)\\p{L}*)", "iu"),
+  // Help for the military is the work of charities and state centres, but a private lawyer may offer it too.
+  new RegExp("^(?!.*(адвокат|юрист|бюро))(?=.*" + W + "(допомоги|помощи)\\s+(військов|военн))", "iu"),
+  // "Поліклініка №3", "Дитяча стоматологічна поліклініка": numbered and children's ones are municipal.
+  // "24" is round-the-clock and a name of its own ("Дитяча поліклініка Добробут") is a private clinic.
+  new RegExp(W + "(поліклінік|поликлиник)\\p{L}*\\s*((№|N|No\\.?)\\s*\\d|(?!24(?!\\d))\\d)|"
+    + W + "(дитяч|детск)\\p{L}*\\s+(\\p{L}+\\s+){0,3}(поліклінік|поликлиник)\\p{L}*(\\s*$|\\s*[,(]|\\s+\\p{L}+\\s+(р-ну|район|міста|города|област))", "iu"),
   new RegExp(W + "(міськ|обласн|районн|державн|городск|областн)\\p{L}*\\s+(\\p{L}+\\s+){0,3}(поліклінік|лікарн|поликлиник|больниц|суд" + E + ")", "iu"),
   // Poland, Germany and Austria, English-speaking countries.
   new RegExp(W + "(urząd|gmina|starostwo|ministerstwo|samodzielny\\s+publiczny|komenda\\s+(miejska|powiatowa)|sąd\\s+(rejonowy|okręgowy))" + E, "iu"),
   new RegExp(W + "(stadtverwaltung|gemeindeamt|gemeindeverwaltung|landratsamt|bundesamt|finanzamt|ordnungsamt|bezirksamt|amtsgericht)" + E + "|^(altes |neues )?rathaus$", "iu"),
-  new RegExp(W + "((city|county|borough|district|town|parish)\\s+council|municipality|town\\s+hall|city\\s+hall|department\\s+of)" + E, "iu"),
+  new RegExp(W + "((city|county|borough|district|town|parish)\\s+council|municipality|department\\s+of\\s+(the\\s+)?(health|justice|education|transport|labou?r|defen[cs]e|agriculture|state|treasury|interior|finance|public|social|motor|environment|housing|revenue|veterans))" + E + "|" + W + "(town|city)\\s+hall(\\s+of" + E + "|\\s*$)", "iu"),
 ];
 
 const PUBLIC_HOST = /(^|\.)(gov|gouv|gob|govt)\.[a-z]{2}$|\.gov$|\.gc\.ca$|\.gouv\.fr$|(^|\.)bund\.de$/i;
@@ -127,7 +138,7 @@ export function isPublicBody(name: string, type = ""): boolean {
 
 // ─── Names that name nothing ─────────────────────────────
 
-const JUNK_WORDS = /^(зуб|зубы|зуби|лікар|врач|приватн|частн|кабінет|кабинет|юрист|адвокат|нотаріус|нотариус|автосервіс|автосервис|шиномонтаж|перукарн|парикмахер|кавярн|кофейн|стоматолог)/;
+const JUNK_WORDS = /^(зуб|зубы|зуби|лікар|врач|юридичн|юридическ|фірма$|фирма$|приватн|частн|кабінет|кабинет|юрист|адвокат|нотаріус|нотариус|автосервіс|автосервис|шиномонтаж|перукарн|парикмахер|кавярн|кофейн|стоматолог)/;
 const STREET_WORD = "(улица|ул\\.?|вулиця|вул\\.?|набережна|набережная|проспект|просп\\.?|провулок|переулок|площа|бульвар|St|Ave|Street|Avenue)";
 // The street word just before the house number ("Сичеславская Набережная 27") or first ("вул. Зелена, 5").
 const STREET_ONLY = new RegExp("^([\\p{L}\\d\\s.'’ʼ-]*(?<!\\p{L})" + STREET_WORD + "(?!\\p{L})|" + STREET_WORD + "(?!\\p{L})[\\p{L}\\s.'’ʼ-]*)[\\s,]*\\d+\\s?\\p{L}?$", "iu");
@@ -135,6 +146,12 @@ const STREET_ONLY = new RegExp("^([\\p{L}\\d\\s.'’ʼ-]*(?<!\\p{L})" + STREET_W
 /** "Стоматологія", "Зубы", "Сичеславская Набережная 27": the niche or an address instead of a company name. */
 export function isJunkName(name: string): boolean {
   return Boolean(name) && (STREET_ONLY.test(name.trim()) || genericOnly(name, JUNK_WORDS));
+}
+
+/** "Адвокат" says nothing on a card: the company's own domain does. */
+export function displayName(lead: { name: string; website?: string; kind?: string }): string {
+  if (!isJunkName(lead.name) || !known(lead.website) || ["social", "foreign", "lost-domain", "public"].includes(lead.kind || "")) return lead.name;
+  try { return new URL(/^https?:/i.test(lead.website!) ? lead.website! : "https://" + lead.website).hostname.replace(/^www\./i, "") || lead.name; } catch { return lead.name; }
 }
 
 /** Map entries nobody could be called or written to about. */
@@ -204,6 +221,18 @@ export function refreshSaved<T extends SavedLead>(saved: T, now = Date.now()): T
   const lead = withoutBlanks(saved);
   if (lead.address) lead.address = cleanAddress(lead.address);
   if (lead.evidence) lead.evidence = lead.evidence.map(e => ({ ...e, label: withoutDayCount(e.label) }));
+  // The date passed after the check: the domain may well be renewed by now, so it says nothing until checked again.
+  const stale = lead.expiry?.what === "domain" && Date.parse(lead.expiry.date) < now && Date.parse(lead.checkedAt || "") < Date.parse(lead.expiry.date);
+  if (lead.expiry?.what === "domain" && lead.gaps) {
+    const other = lead.gaps.some(g => g.strong && !DOMAIN_GAP.test(g.label) && !SLOW.test(g.label) && !BONUS.test(g.label));
+    const strong = !stale && (other || daysTo(lead.expiry.date, now) <= DOMAIN_URGENT_DAYS);
+    lead.gaps = stale ? lead.gaps.filter(g => !DOMAIN_GAP.test(g.label)) : lead.gaps.map(g => DOMAIN_GAP.test(g.label) ? { ...g, strong } : g);
+    if (!strong) lead.summary = (lead.summary || "").replace(/продовженого домену \([^)]*\)(, )?/, "").replace(/, \.$/, ".");
+  }
+  if (stale) {
+    delete lead.expiry;
+    lead.suggestion = "Строк домену минув після перевірки, його могли продовжити. Натисніть «Перевірити ще раз».";
+  }
   if (lead.gaps) {
     lead.gaps = lead.gaps.map(g => ({ strong: g.strong && !BONUS.test(g.label), label: withoutDayCount(g.label) }))
       // This version came from a bundled library, not from WordPress itself.
@@ -213,6 +242,7 @@ export function refreshSaved<T extends SavedLead>(saved: T, now = Date.now()): T
     lead.summary = /^На сайті немає: ?\.$/.test(summary) || (/^На сайті немає: швидкості[^)]*\)\.$/.test(summary) && !lead.gaps.some(g => g.strong))
       ? lead.gaps.length ? workingSummary(lead.gaps.length) : "Явної проблеми з перевірених ознак не виявлено." : summary;
   }
+  lead.summary = (lead.summary || "").replace(OPENED_LINK, NO_ISSUE);
   if (!lead.kind) {
     if (/^Замість власного сайту/.test(lead.summary || "")) lead.kind = "social";
     else if (/^На карті не вказано власного сайту/.test(lead.summary || "")) lead.kind = "no-site";
@@ -223,7 +253,7 @@ export function refreshSaved<T extends SavedLead>(saved: T, now = Date.now()): T
     lead.kind = "unclear";
     lead.confidence = "partial";
     lead.summary = "Сайт не відкрився під час перевірки, але з іншого сервера це ще не підтверджено.";
-    lead.suggestion = "Запустіть пошук ще раз або відкрийте сайт самі.";
+    lead.suggestion = "Натисніть «Перевірити ще раз» або відкрийте сайт самі.";
   }
   if (isPublicBody(lead.name) && (lead.status || "new") === "new") {
     lead.kind = "public";
@@ -232,13 +262,16 @@ export function refreshSaved<T extends SavedLead>(saved: T, now = Date.now()): T
   if (lead.kind) {
     const score = leadScore(lead, lead, now);
     if (lead.kind === "site" && lead.priority === "high" && !lead.gaps?.some(g => g.strong) && !lead.broken)
-      lead.priority = (lead.gaps || []).filter(g => !EXTRA.test(g.label)).length >= 3 ? "review" : "low";
+      lead.priority = (lead.gaps || []).filter(g => !EXTRA.test(g.label)).length >= 3 || (lead.expiry && daysTo(lead.expiry.date, now) <= 30) ? "review" : "low";
     lead.priority = leadPriority(lead, score);
     lead.score = score;
   }
   return lead;
 }
 
+/** What was checked is evidence; the card states the conclusion. */
+export const NO_ISSUE = "Сайт працює, явної проблеми не виявлено.";
+const OPENED_LINK = /^Сторінка за посиланням «.*» відкрилася\.$/;
 export const PUBLIC_HINT = "Схоже на державну або громадську установу: такі замовляють через закупівлі, холодна пропозиція не спрацює.";
 export const workingSummary = (count: number) =>
   "Сайт працює, але є що покращити (" + plural(count, "пункт", "пункти", "пунктів") + ").";

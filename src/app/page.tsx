@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Activity, ArrowUpRight, CalendarClock, Check, ChevronDown, BarChart3, CircleHelp, ClipboardList, Copy, Download, FileText, Mail, MessageCircle, PenLine, Phone, Send, UserRound, ExternalLink, KeyRound, ListFilter, LoaderCircle, MapPin, Pause, Play, Plus, Radar, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { COUNTRIES, citiesForCountry, nicheChipsForCountry } from "@/lib/countries";
 import { salesAnalytics } from "@/lib/analytics";
-import { mobileUa, plural } from "@/lib/lead-rules";
+import { displayName, mobileUa, plural } from "@/lib/lead-rules";
 import "./workspace.css";
 
 const services = { website: "Сайт для бізнесу", booking: "Онлайн-запис" };
@@ -101,7 +101,7 @@ function SearchForm({ onCreate, busy }: { onCreate: (form: Action) => void; busy
   </form>;
 }
 
-function CampaignItem({ item, perRun, perSearch, busy, selected, select, act, setCadence }: { item: Campaign; perRun: number; perSearch: number; busy: boolean; selected: boolean; select: () => void; act: (action: string) => void; setCadence: (cadence: Cadence) => void }) {
+function CampaignItem({ item, cards, perRun, perSearch, busy, selected, select, act, setCadence }: { item: Campaign; perRun: number; perSearch: number; busy: boolean; selected: boolean; select: () => void; act: (action: string) => void; setCadence: (cadence: Cadence) => void; cards: number }) {
   const running = [...activePhases, "retry"].includes(item.phase) && !item.paused;
   const nextLabel = item.phase === "retry" ? "Повтор після збою" : activePhases.includes(item.phase) ? "Наступний етап перевірки" : "Наступний пошук";
   const [confirm, setConfirm] = useState(false);
@@ -124,7 +124,8 @@ function CampaignItem({ item, perRun, perSearch, busy, selected, select, act, se
         {item.sourceDate && <p>Дані станом на {item.sourceDate.slice(0, 10)}</p>}
       </details>}
       <div className="lf-tools">
-        <button className="lf-btn lf-small" disabled={busy || running || item.paused} onClick={() => act("run")}><Play /> Запустити</button>
+        <button className="lf-btn lf-small" disabled={busy || running || item.paused} title="Знайти нові компанії" onClick={() => act("run")}><Play /> Запустити</button>
+        {cards > 0 && !running && !item.paused && <button className="lf-btn lf-small" disabled={busy} title={"Перевірити ще раз усі картки цього пошуку: " + cards + ". До пів хвилини на кожну, сторінку можна закрити."} onClick={() => act("recheck")}><RefreshCw /> Перевірити всі ще раз</button>}
         {left !== 0 && !running && !item.paused && <button className="lf-btn lf-small" disabled={busy} title="Перевірити наступні компанії, яких ще немає в кабінеті" onClick={() => act("more")}><Plus /> Ще {left === null ? perRun : Math.min(perRun, left)}</button>}
         {item.cadence !== "manual" && <button className="lf-btn lf-small" disabled={busy} onClick={() => act(item.paused ? "resume" : "pause")}>{item.paused ? <Play /> : <Pause />}{item.paused ? "Відновити" : "Пауза"}</button>}
         <button className="lf-icon-btn" aria-label={'Видалити пошук ' + item.query} title="Видалити пошук" disabled={busy} onClick={() => setConfirm(v => !v)}><Trash2 size={15}/></button>
@@ -294,12 +295,14 @@ function DraftBox({ lead, sender, busy, drafting, write, save }: { lead: Lead; s
   </details>;
 }
 
-function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote, saveDraft, write, reportAct }: {
+function LeadCard({ lead, recheck, running, sender, campaign, busy, drafting, saveStatus, saveNote, saveDraft, write, reportAct }: {
   lead: Lead; sender?: Sender | null; campaign?: Campaign; busy: boolean; drafting: boolean;
   saveStatus: (status: Status) => void;
   saveNote: (notes: string, previous: string) => Promise<boolean>;
   saveDraft: (text: string, revision: string) => Promise<boolean>;
   write: () => void;
+  recheck: () => void;
+  running: boolean;
   reportAct: (action: "report" | "report-delete") => void;
 }) {
   const [note, setNote] = useState<{ text: string; previous: string } | null>(null);
@@ -322,7 +325,8 @@ function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote
       <time dateTime={lead.checkedAt}>{dateLabel(lead.checkedAt)}</time></div>
     {lead.expiry && <div className="lf-expiry">{expiryLabel(lead.expiry)}</div>}
     {lead.status === "contacted" && (daysAgo(lead.statusAt) ?? 0) >= 3 && <div className="lf-remind">🔔 Написали {daysAgo(lead.statusAt)} дн. тому, відповіді ще немає — час нагадати про себе.</div>}
-    <h3>{lead.name}</h3>
+    <h3>{displayName(lead)}</h3>
+    {displayName(lead) !== lead.name && <div className="lf-muted">На карті: «{lead.name}»</div>}
     <div className="lf-place"><MapPin size={15} /> {known(lead.address) || campaign?.city || "Адресу не вказано"}</div>
     {(lead.branches || 1) > 1 && <div className="lf-branches">Мережа · {pointsLabel(lead.branches || 1)} у радіусі пошуку</div>}
     <p className="lf-summary">{lead.summary}</p>
@@ -345,6 +349,7 @@ function LeadCard({ lead, sender, campaign, busy, drafting, saveStatus, saveNote
       <a className="lf-btn lf-small" href={"tel:" + mobile}><Phone /> {mobile}</a>
     </div>}
     {lead.suggestion && <p className="lf-suggestion"><strong>{lead.priority === "high" ? "Що запропонувати" : "Наступна дія"}</strong> {lead.suggestion}</p>}
+    <div className="lf-tools"><button className="lf-btn lf-small" disabled={busy || running || campaign?.paused} title={running ? "Цей пошук зараз працює: дочекайтеся завершення" : "Перевірити сайт цієї компанії за поточними правилами"} onClick={recheck}><RefreshCw /> Перевірити ще раз</button></div>
     <ReportBox lead={lead} busy={busy} act={reportAct}/>
     <DraftBox lead={lead} sender={sender} busy={busy} drafting={drafting} write={write} save={saveDraft}/>
     <details><summary>Докази й контакти <ChevronDown size={15} /></summary>
@@ -493,19 +498,19 @@ export default function Home() {
           {formVisible && <SearchForm onCreate={form => void mutate({ action: "create", ...form })} busy={mutating || !data}/>}
           {campaigns.length > 0 && <div className="lf-campaigns">
             <button className={'lf-all ' + (!selected ? "selected" : "")} onClick={() => setSelected("")} aria-pressed={!selected}>Усі пошуки <span>{campaigns.length}</span></button>
-            {campaigns.map(c => <CampaignItem key={c.id} item={c} perRun={data?.limits.perRun ?? 12} perSearch={data?.limits.perSearch ?? 120} selected={selected === c.id} select={() => setSelected(c.id)} busy={mutating} act={action => void mutate({ action, id: c.id })} setCadence={cadence => void mutate({ action: "cadence", id: c.id, cadence })} />)}
+            {campaigns.map(c => <CampaignItem key={c.id} item={c} cards={leads.filter(l => l.campaignId === c.id).length} perRun={data?.limits.perRun ?? 12} perSearch={data?.limits.perSearch ?? 120} selected={selected === c.id} select={() => setSelected(c.id)} busy={mutating} act={action => void mutate({ action, id: c.id })} setCadence={cadence => void mutate({ action: "cadence", id: c.id, cadence })} />)}
           </div>}
         </section>{data && <SenderPanel key={workspaceVersion} sender={data.sender} busy={mutating} save={(sender, changed) => mutate({ action: "settings", sender, changed })}/>}{data && <AccessPanel busy={mutating} transfer={transfer} restore={code => mutate({ action: "restore", code })}/>}</aside>
         <section className="lf-panel lf-results" aria-labelledby="lf-results-title">
           <div className="lf-panel-head"><div><h2 id="lf-results-title">Компанії <span className="lf-count">{scoped.length}</span></h2>{chosen && <p>{chosen.query} · {chosen.city}</p>}</div><a className="lf-btn lf-small" href={"/api/workspace?export=csv" + (selected ? "&campaign=" + encodeURIComponent(selected) : "")} download title="Завантажити таблицю для Excel або Google Таблиць"><Download size={15}/> Таблиця</a><label className="lf-status-filter"><ListFilter size={16}/><span className="sr-only">Фільтр за статусом</span><select value={status} onChange={e => setStatus(e.target.value as Status | "all")}><option value="all">Усі статуси</option>{Object.entries(statuses).map(([id, name]) => <option value={id} key={id}>{name}</option>)}</select></label></div>
           <div className="lf-tabs" aria-label="Пріоритет компаній">{(["all", "high", "review", "low"] as const).map(id => <button key={id} aria-pressed={priority === id} onClick={() => setPriority(id)}>{id === "all" ? "Усі" : id === "high" ? "Високий" : id === "review" ? "Уточнити" : "Низький"} <span>{id === "all" ? byStatus.length : byStatus.filter(l => l.priority === id).length}</span></button>)}{hiddenPublic > 0 && <button aria-pressed={showPublic} onClick={() => setShowPublic(v => !v)}>{showPublic ? "Сховати" : "Показати"} держустанови <span>{hiddenPublic}</span></button>}</div>
-          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} sender={data?.sender} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
+          {visible.length ? <div className="lf-lead-list">{visible.map(l => <LeadCard key={l.id} lead={l} sender={data?.sender} campaign={campaigns.find(c => c.id === l.campaignId)} busy={mutating} drafting={drafting === l.id} running={campaigns.some(c => c.id === l.campaignId && !c.paused && [...activePhases, "retry"].includes(c.phase))} recheck={() => void mutate({ action: "recheck", id: l.campaignId, lead: l.id })} write={() => { setDrafting(l.id); void mutate({ action: "draft", id: l.id, revision: l.draft?.revision ?? l.draft?.at }).finally(() => setDrafting("")); }} reportAct={action => void mutate({ action, id: l.id, previousToken: l.report?.token ?? null })} saveStatus={value => void mutate({ action: "status", id: l.id, status: value })} saveNote={(notes, previous) => mutate({ action: "note", id: l.id, notes, previous })} saveDraft={(text, revision) => mutate({ action: "draft-save", id: l.id, text, revision })}/>)}</div> :
             <div className="lf-empty" aria-live="polite"><span className="lf-empty-icon">{loading || checkingSelection ? <LoaderCircle className="animate-spin"/> : <Search/>}</span>
               <h3>{loading ? "Відкриваємо кабінет" : !data ? "Не вдалося відкрити кабінет" : scoped.length ? "За цими фільтрами компаній немає" : checkingSelection ? "Пошук триває" : campaigns.length ? "Для цього пошуку ще немає компаній" : "Тут з’являться знайдені компанії"}</h3>
               <p>{loading ? "Завантажуємо збережені пошуки та результати." : !data ? "Спробуйте оновити дані." : scoped.length ? "Змініть пріоритет або статус, щоб побачити інші результати." : checkingSelection ? "Результати з’являтимуться в міру перевірки сайтів." : campaigns.length ? "Стан останньої перевірки вказано в картці пошуку." : "Створіть перший пошук. У кожній картці будуть висновок перевірки, його джерела та статус роботи."}</p>
               {scoped.length > 0 && <button className="lf-btn lf-small" onClick={() => { setPriority("all"); setStatus("all"); }}>Скинути фільтри</button>}
             </div>}
-          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет — це 70 балів і більше, підтверджена причина й контакт. Спершу йдуть домени, що зникли чи спливають, і сайти, які не відкрилися з двох різних серверів. Компанії без сайту стають високими лише після пошуку в Google, доти вони в «Уточнити». Лише повільний сайт або відсутність онлайн-запису — не привід, а доповнення. Державні установи приховано.</p></details>
+          <details className="lf-ranking"><summary><CircleHelp size={16}/> Як визначається пріоритет <ChevronDown size={15}/></summary><p>Високий пріоритет — це 70 балів і більше, підтверджена причина й контакт. Спершу йдуть домени, що зникли, прострочені або спливають за тиждень, і сайти, які не відкрилися з двох різних серверів. Компанії без сайту стають високими лише після пошуку в Google, доти вони в «Уточнити». Домен, що спливає протягом місяця, — привід дружньо нагадати, тому він в «Уточнити». Лише повільний сайт або відсутність онлайн-запису — не привід, а доповнення. Державні установи приховано.</p></details>
         </section>
       </div>
     </main><footer className="lf-foot"><div className="lf-container">Lead Finder <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div></footer>

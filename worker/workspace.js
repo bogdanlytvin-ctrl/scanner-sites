@@ -1,10 +1,10 @@
 import { SourceError, classify, retryDelay } from "../src/lib/failures.ts";
-import { isEmptyEntry, isPublicBody, refreshSaved, withoutBlanks } from "../src/lib/lead-rules.ts";
+import { displayName, isEmptyEntry, isJunkName, isPublicBody, refreshSaved, withoutBlanks } from "../src/lib/lead-rules.ts";
 import { Budget, Ledger, SEARCHES_PER_DAY } from "./usage.js";
 
 // All user records live in a separate SQLite-backed Durable Object per private session.
 // perSearch: cards one search may collect; discover: how many companies of the area are counted.
-const LIMITS = { campaigns: 5, perRun: 12, perSearch: 120, discover: 500, draftsPerDay: 40, reportsPerDay: 60 };
+const LIMITS = { campaigns: 5, perRun: 12, perSearch: 120, discover: 500, draftsPerDay: 40, reportsPerDay: 60, rechecksPerDay: 200 };
 const REPORT_DAYS = 180;
 const REPORT_MAX_LENGTH = 600_000;
 const reportToken = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
@@ -184,7 +184,7 @@ export function offerFacts(lead, campaign) {
     : broken ? "сайт не працює"
     : "сайт працює, але є що покращити";
   return {
-    name: lead.name,
+    name: displayName(lead),
     city: campaign?.city || "",
     niche: campaign?.query || "",
     language: languageOf(campaign?.country).name,
@@ -257,7 +257,7 @@ export function leadsCsv(leads, campaigns) {
     "Висновок", "Чого не вистачає", "Строк домену/SSL", "Нотатка", "Звіт для клієнта", "Перевірено"];
   const rows = leads.map((l) => {
     const c = byId.get(l.campaignId) || {};
-    return [l.name, c.query, c.city, PRIORITY_NAMES[l.priority] || l.priority, l.score ?? "", STATUS_NAMES[l.status] || l.status,
+    return [displayName(l), c.query, c.city, PRIORITY_NAMES[l.priority] || l.priority, l.score ?? "", STATUS_NAMES[l.status] || l.status,
       filled(l.phone) ? l.phone : "", l.email || "", l.contact?.value || "", filled(l.website) ? l.website : "", filled(l.address) ? l.address : "",
       l.summary, (l.gaps || []).map((g) => g.label).join("; "), l.expiry ? (l.expiry.what === "domain" ? "домен до " : "SSL до ") + l.expiry.date.slice(0, 10) : "",
       l.notes || "", l.report ? "/r/" + l.report.token : "", (l.checkedAt || "").slice(0, 10)];
@@ -304,13 +304,13 @@ export async function workspaceRequest(request, ns) {
     if (!data || typeof data.action !== "string")
       return failure("Невідома дія.");
     if (
-      ["create", "run", "more", "resume", "transfer", "restore", "draft", "report"].includes(data.action)
+      ["create", "run", "more", "recheck", "resume", "transfer", "restore", "draft", "report"].includes(data.action)
     ) {
       const ip = await sha(request.headers.get("CF-Connecting-IP") || "local");
       const allowed = await directory().fetch("https://internal/admit", {
         method: "POST",
         // Offer drafts get their own hourly counter so they don't eat into search runs.
-        body: (["draft", "report"].includes(data.action) ? data.action + ":" : "") + ip,
+        body: (["draft", "report", "recheck"].includes(data.action) ? data.action + ":" : "") + ip,
       });
       if (!allowed.ok)
         return failure("Ліміт запусків. Спробуйте за годину.", 429);
@@ -627,7 +627,7 @@ export class Workspace {
     const shot = this.sql.exec("SELECT data FROM shots WHERE id=?", lead.id).toArray()[0]?.data;
     return {
       v: 1,
-      name: lead.name,
+      name: displayName(lead),
       city: campaign?.city || "",
       website: filled(lead.website) ? lead.website : "",
       kind: lead.kind || "",
@@ -823,12 +823,14 @@ export class Workspace {
   }
   snapshot() {
     const campaigns = this.allCampaigns().map(
-      ({ queue, geo, attempt, version, lastStarted, limited, later, starts, more, ...c }) => c,
+      ({ queue, geo, attempt, version, lastStarted, limited, later, starts, more, recheck, dueAfter, ...c }) => c,
     );
     const leads = this.sql
       .exec("SELECT body FROM leads")
       .toArray()
-      .map((r) => refreshSaved(JSON.parse(r.body)));
+      .map((r) => refreshSaved(JSON.parse(r.body)))
+      // Saved by older rules: no company name, nobody to call, nothing written about it by the user.
+      .filter((l) => !(l.status === "new" && !l.notes && !l.draft && !l.report && !l.contact && isJunkName(l.name) && isEmptyEntry(l)));
     const rank = { high: 0, review: 1, low: 2 };
     leads.sort(
       (a, b) =>
@@ -855,8 +857,12 @@ export class Workspace {
       sender: this.sender(),
     });
   }
-  queue(c, more = false) {
+  /** `recheck`: ids of the saved companies to check again instead of looking for new ones. */
+  queue(c, more = false, recheck = null) {
     c.more = more;
+    c.recheck = recheck;
+    // A re-check does not move the search's own schedule.
+    c.dueAfter = recheck ? (c.phase === "done" && c.nextAt) || null : null;
     c.version = crypto.randomUUID();
     c.phase = "queued";
     c.queue = [];
@@ -866,8 +872,8 @@ export class Workspace {
     c.limited = 0;
     c.later = 0;
     c.starts = 0;
-    c.message = "Очікує фонового пошуку.";
-    c.lastStarted = Date.now();
+    c.message = recheck ? "Очікує повторної перевірки." : "Очікує фонового пошуку.";
+    if (!recheck) c.lastStarted = Date.now();
     this.save(c, Date.now() + 500);
   }
   change(data) {
@@ -994,6 +1000,18 @@ export class Workspace {
       if (data.action === "more" && c.paused) return failure("Пошук на паузі. Спершу відновіть його.", 409);
       c.paused = false;
       this.queue(c, data.action === "more");
+    } else if (data.action === "recheck") {
+      if (c.paused) return failure("Пошук на паузі. Спершу відновіть його.", 409);
+      if (activePhases.includes(c.phase)) return failure("Цей пошук ще працює. Дочекайтеся завершення й натисніть ще раз.", 409);
+      const saved = this.sql.exec("SELECT body FROM leads WHERE campaign=?", c.id).toArray().map((r) => JSON.parse(r.body));
+      const chosen = data.lead === undefined ? saved : saved.filter((l) => l.id === data.lead);
+      if (!chosen.length) return failure("Компанію не знайдено.", 404);
+      const key = "rechecks:" + Math.floor(Date.now() / DAY), used = Number(this.transient(key) || 0);
+      if (used + chosen.length > LIMITS.rechecksPerDay)
+        return failure("Денний ліміт повторних перевірок — " + LIMITS.rechecksPerDay + " компаній, сьогодні лишилося " + Math.max(0, LIMITS.rechecksPerDay - used) + ".", 429);
+      this.setTransient(key, String(used + chosen.length), (Math.floor(Date.now() / DAY) + 1) * DAY);
+      // The longest unchecked first, so an interrupted run still brings news.
+      this.queue(c, false, chosen.sort((a, b) => (a.triedAt || a.checkedAt || "").localeCompare(b.triedAt || b.checkedAt || "")).map((l) => l.osmId));
     } else return failure("Невідома дія.");
   }
   async schedule() {
@@ -1008,7 +1026,33 @@ export class Workspace {
     c.message = message;
     c.queue = [];
     const period = repeat && { daily: DAY, weekly: 7 * DAY }[c.cadence];
-    this.save(c, period ? Date.now() + period : null);
+    this.save(c, !period ? null : c.recheck && c.dueAfter ? Math.max(Date.now() + MINUTE, Date.parse(c.dueAfter)) : Date.now() + period);
+  }
+  /** The companies of a re-check as the map listed them; a card the list no longer has is taken from the cabinet. */
+  recheckQueue(c, listed) {
+    const byId = new Map(listed.map((b) => [b.osmId, b]));
+    return c.recheck.flatMap((osmId) => {
+      const row = this.sql.exec("SELECT body FROM leads WHERE id=?", c.id + "/" + osmId).toArray()[0];
+      if (!row) return [];
+      if (byId.has(osmId)) return [byId.get(osmId)];
+      const l = withoutBlanks(JSON.parse(row.body));
+      const social = l.contact?.kind === "social" ? l.contact.value : "";
+      return [{
+        osmId, name: l.name, website: l.foundWebsite ? "" : l.website, phone: l.phone, email: l.email, address: l.address,
+        branches: l.branches, branchAddresses: l.branchAddresses,
+        ...(social && { [/t\.me/.test(social) ? "telegram" : /facebook/.test(social) ? "facebook" : "instagram"]: social }),
+      }];
+    });
+  }
+  startRecheck(c, businesses) {
+    c.queue = this.recheckQueue(c, groupBranches(shareBrandSites(businesses.map(withoutBlanks))));
+    c.checked = 0;
+    c.total = c.queue.length;
+    c.attempt = 0;
+    if (!c.total) return this.finish(c, "done", "Немає що перевіряти.");
+    c.phase = "checking";
+    c.message = "Перевіряємо збережені компанії ще раз.";
+    this.save(c, Date.now() + 300);
   }
   async alarm() {
     const row = this.sql
@@ -1046,6 +1090,11 @@ export class Workspace {
     this.save(c, Date.now() + 3 * MINUTE);
     try {
       const cachedKey = "candidates:" + c.id;
+      if (c.recheck) {
+        // The list of the last search is enough; the map is not asked again.
+        const list = this.transient(cachedKey);
+        return this.startRecheck(c, list ? JSON.parse(list).businesses : []);
+      }
       let discovery;
       try {
         discovery = await this.metered(

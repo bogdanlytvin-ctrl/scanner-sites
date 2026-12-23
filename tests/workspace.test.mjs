@@ -426,7 +426,7 @@ test("CSV export: the user's own leads, per search or all, Excel-safe and formul
   const text = new TextDecoder().decode(bytes);
   const [head, row] = text.trim().split("\r\n");
   assert.match(head, /^Назва,Ніша,Місто,Пріоритет,Оцінка,Статус/);
-  assert.match(row, /^Clinic,стоматологія,Львів,Уточнити,\d+,Звернувся,/);
+  assert.match(row, /^example\.org,стоматологія,Львів,Уточнити,\d+,Звернувся,/);
   assert.match(row, /,"'=HYPERLINK\(""http:\/\/evil""\)",/, "a formula is neutralised");
   assert.match(row, /,\+380000000000,/, "a phone stays a plain phone");
   assert.match(row, /"Дзвонив, кажуть ""передзвоніть""; \+380"/);
@@ -895,4 +895,50 @@ test("entries without a name and a contact are left out, N/A is stored as empty,
   const { leads } = await w.snapshot().json();
   assert.deepEqual([leads.length, w.get(id).nameless], [1, 1]);
   assert.deepEqual([leads[0].address, leads[0].website, leads[0].summary], ["", "https://leolex.example/", "Львівua"]);
+});
+
+test("«check again»: one card or all of them, no new companies, the map is not asked, the schedule stays", async () => {
+  let searches = 0, round = 1; const asked = [];
+  const list = many(20, { instagram: "https://instagram.com/x" });
+  const { w, id, ns, cookie } = await opened(list, {
+    discoverBusinessesAt: async () => { searches++; return { businesses: list, source: "Map" }; },
+    assessLead: async (b) => { asked.push(b); return { ...assessment, checkedAt: new Date().toISOString(), summary: "перевірка " + round }; },
+  });
+  const call = async (body) => workspaceRequest(makeReq(body, cookie), ns);
+  const work = async () => { do await tick(w, id); while (!["done", "error"].includes(w.get(id).phase)); };
+  const before = w.snapshot().json ? (await w.snapshot().json()).leads : [];
+  assert.equal(before.length, 12);
+  await call({ action: "cadence", id, cadence: "weekly" });
+  const due = w.get(id).nextAt;
+  const one = before[3];
+  await post(w, { action: "note", id: one.id, notes: "моя нотатка", previous: "" });
+  asked.length = 0; round = 2;
+  assert.equal((await call({ action: "recheck", id, lead: one.id })).status, 200);
+  assert.equal((await call({ action: "recheck", id })).status, 409, "still working");
+  await work();
+  assert.deepEqual(asked.map(b => b.osmId), [one.osmId]);
+  assert.equal(asked[0].instagram, "https://instagram.com/x", "all the map knows is used");
+  assert.deepEqual([w.leadRow(one.id).summary, w.leadRow(one.id).notes], ["перевірка 2", "моя нотатка"]);
+  assert.equal(w.get(id).nextAt, due);
+
+  asked.length = 0; round = 3;
+  assert.equal((await call({ action: "recheck", id })).status, 200);
+  await work();
+  const after = (await w.snapshot().json()).leads;
+  assert.deepEqual([asked.length, after.length, searches], [12, 12, 1]);
+  assert.ok(after.every(l => l.summary === "перевірка 3"));
+
+  // The saved list is gone: cards are checked by what they hold.
+  w.sql.exec("DELETE FROM transient WHERE key=?", "candidates:" + id);
+  asked.length = 0;
+  await call({ action: "recheck", id, lead: one.id });
+  await work();
+  assert.deepEqual([asked[0].osmId, asked[0].website, searches], [one.osmId, one.website, 1]);
+
+  assert.equal((await call({ action: "recheck", id, lead: "nope" })).status, 404);
+  assert.equal((await call({ action: "recheck", id: "nope" })).status, 404);
+  w.setTransient("rechecks:" + Math.floor(Date.now() / 86_400_000), "199", Date.now() + 1e6);
+  const refused = await call({ action: "recheck", id });
+  assert.equal(refused.status, 429);
+  assert.match((await refused.json()).error, /лишилося 1\./);
 });
